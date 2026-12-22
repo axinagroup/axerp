@@ -551,9 +551,7 @@ class TestPurchaseReceipt(AXERPTestSuite):
 		stock_bin = {"item_code": item, "warehouse": pr.items[0].warehouse}
 		self.assertEqual(frappe.db.get_value("Bin", stock_bin, "actual_qty"), 1.0)
 
-	@AXERPTestSuite.change_settings(
-		"Buying Settings", {"bill_for_rejected_quantity_in_purchase_invoice": 0}
-	)
+	@AXERPTestSuite.change_settings("Buying Settings", {"bill_for_rejected_quantity_in_purchase_invoice": 0})
 	def test_returned_qty_is_counted_in_the_receipt_row_uom(self):
 		"""A return of 10 Nos of a row bought as 10 Box of 10 Nos returns 1 Box, leaving 9 Box to invoice."""
 		from erpnext.controllers.sales_and_purchase_return import make_return_doc
@@ -572,9 +570,7 @@ class TestPurchaseReceipt(AXERPTestSuite):
 		self.assertEqual(get_returned_qty_of_rows([pr.items[0].name]), {pr.items[0].name: 1})
 		self.assertEqual(make_purchase_invoice(pr.name).items[0].qty, 9)
 
-	@AXERPTestSuite.change_settings(
-		"Buying Settings", {"bill_for_rejected_quantity_in_purchase_invoice": 0}
-	)
+	@AXERPTestSuite.change_settings("Buying Settings", {"bill_for_rejected_quantity_in_purchase_invoice": 0})
 	def test_full_return_in_another_uom_leaves_nothing_to_invoice(self):
 		"""0.3 Kg returned of 3 Box of 0.1 Kg is all 3 Box, not 2.9999999999999996."""
 		from erpnext.controllers.sales_and_purchase_return import make_return_doc
@@ -10323,9 +10319,7 @@ class TestPurchaseReceipt(AXERPTestSuite):
 
 		self.assertEqual(pr_return.docstatus, 1)
 
-	@AXERPTestSuite.change_settings(
-		"Buying Settings", {"bill_for_rejected_quantity_in_purchase_invoice": 0}
-	)
+	@AXERPTestSuite.change_settings("Buying Settings", {"bill_for_rejected_quantity_in_purchase_invoice": 0})
 	def test_rejected_returns_do_not_lower_billed_percentage(self):
 		receipt = self.make_receipt_with_rejected_qty()
 		self.submit_receipt_return(receipt, 2, from_rejected_warehouse=True)
@@ -10335,9 +10329,7 @@ class TestPurchaseReceipt(AXERPTestSuite):
 		invoice.submit()
 		self.assertEqual(frappe.db.get_value("Purchase Receipt", receipt.name, "per_billed"), 75)
 
-	@AXERPTestSuite.change_settings(
-		"Buying Settings", {"bill_for_rejected_quantity_in_purchase_invoice": 0}
-	)
+	@AXERPTestSuite.change_settings("Buying Settings", {"bill_for_rejected_quantity_in_purchase_invoice": 0})
 	def test_invoice_after_return_subtracts_only_accepted_returns(self):
 		receipt = self.make_receipt_with_rejected_qty()
 		self.submit_receipt_return(receipt, 3)
@@ -10369,9 +10361,7 @@ class TestPurchaseReceipt(AXERPTestSuite):
 			qty=8, rejected_qty=2, rejected_warehouse="_Test Rejected Warehouse - _TC", rate=100
 		)
 
-	@AXERPTestSuite.change_settings(
-		"Buying Settings", {"bill_for_rejected_quantity_in_purchase_invoice": 0}
-	)
+	@AXERPTestSuite.change_settings("Buying Settings", {"bill_for_rejected_quantity_in_purchase_invoice": 0})
 	def test_po_invoice_split_over_receipts_nets_their_returns(self):
 		from erpnext.buying.doctype.purchase_order.test_purchase_order import create_purchase_order
 

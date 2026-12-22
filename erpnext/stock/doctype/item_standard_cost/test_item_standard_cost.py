@@ -1185,9 +1185,7 @@ class TestItemStandardCost(AXERPTestSuite):
 		# The submit must have invalidated the cache, so this reads the freshly submitted rate.
 		self.assertEqual(flt(get_item_standard_rate(item.name, TEST_COMPANY)), 100)
 
-	@AXERPTestSuite.change_settings(
-		"Buying Settings", {"set_landed_cost_based_on_purchase_invoice_rate": 1}
-	)
+	@AXERPTestSuite.change_settings("Buying Settings", {"set_landed_cost_based_on_purchase_invoice_rate": 1})
 	def test_invoice_rate_change_reposts_standard_cost_receipt_gl(self):
 		from erpnext.stock.doctype.purchase_receipt.purchase_receipt import make_purchase_invoice
 		from erpnext.stock.doctype.purchase_receipt.test_purchase_receipt import make_purchase_receipt

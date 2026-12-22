@@ -198,9 +198,7 @@ class TestWorkOrder(AXERPTestSuite):
 		self.assertRaisesRegex(frappe.ValidationError, "not yet produced", manufacture.insert)
 		frappe.get_doc(make_stock_entry(work_order.name, "Manufacture", 4)).submit()
 
-	@AXERPTestSuite.change_settings(
-		"Manufacturing Settings", {"overproduction_percentage_for_work_order": 0}
-	)
+	@AXERPTestSuite.change_settings("Manufacturing Settings", {"overproduction_percentage_for_work_order": 0})
 	def test_manufacture_refused_beyond_transferred_qty_left_after_production(self):
 		rm_item = make_item(properties={"is_stock_item": 1, "valuation_rate": 100}).name
 		fg_item = make_item(properties={"is_stock_item": 1, "stock_uom": "Kg"}).name
@@ -857,9 +855,7 @@ class TestWorkOrder(AXERPTestSuite):
 
 		self.assertEqual(work_order.get_status(), "Completed")
 
-	@AXERPTestSuite.change_settings(
-		"Manufacturing Settings", {"overproduction_percentage_for_work_order": 5}
-	)
+	@AXERPTestSuite.change_settings("Manufacturing Settings", {"overproduction_percentage_for_work_order": 5})
 	def test_operation_targets_include_upstream_process_loss(self):
 		for operations, upstream_losses, total_loss in (
 			([(1, 95, 5), (2, 92, 3), (3, 90, 2)], [0, 5, 8], 10),

@@ -1621,9 +1621,7 @@ class TestSerialandBatchBundle(AXERPTestSuite):
 		make_serial_nos(item_code, serial_nos)
 		self.assertTrue(frappe.db.exists("Serial No", serial_no_id))
 
-	@AXERPTestSuite.change_settings(
-		"Stock Settings", {"auto_create_serial_and_batch_bundle_for_outward": 1}
-	)
+	@AXERPTestSuite.change_settings("Stock Settings", {"auto_create_serial_and_batch_bundle_for_outward": 1})
 	def test_duplicate_serial_and_batch_bundle(self):
 		from erpnext.stock.doctype.purchase_receipt.test_purchase_receipt import make_purchase_receipt
 
@@ -3421,9 +3419,7 @@ class TestSerialandBatchBundleLogic(AXERPTestSuite):
 			{None, se_bundle.items[0].serial_and_batch_bundle},
 		)
 
-	@AXERPTestSuite.change_settings(
-		"Stock Settings", {"auto_create_serial_and_batch_bundle_for_outward": 1}
-	)
+	@AXERPTestSuite.change_settings("Stock Settings", {"auto_create_serial_and_batch_bundle_for_outward": 1})
 	def test_batchwise_valuation_for_same_posting_datetime_entries(self):
 		# an inward at a different rate and multiple outward rows with the same
 		# item and warehouse share the same posting datetime, the tie-breaking
@@ -3507,9 +3503,7 @@ class TestSerialandBatchBundleLogic(AXERPTestSuite):
 		# (20 * 100 + 20 * 250) / 40 = 175
 		self.assert_batchwise_outgoing_rate(item_code, outgoing_rate=175.0, balance_value=5425.0)
 
-	@AXERPTestSuite.change_settings(
-		"Stock Settings", {"auto_create_serial_and_batch_bundle_for_outward": 1}
-	)
+	@AXERPTestSuite.change_settings("Stock Settings", {"auto_create_serial_and_batch_bundle_for_outward": 1})
 	def test_batchwise_valuation_when_bundle_created_before_the_sle(self):
 		# a bundle can be created (drafted) much before / after its SLE, the
 		# tie-breaking for the same posting datetime entries must follow the

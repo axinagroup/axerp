@@ -220,9 +220,7 @@ class TestReactivity(AXERPTestSuite):
 			[optional_item.name, free_item.name],
 		)
 
-	@AXERPTestSuite.change_settings(
-		"Accounts Settings", {"fetch_valuation_rate_for_internal_transaction": 1}
-	)
+	@AXERPTestSuite.change_settings("Accounts Settings", {"fetch_valuation_rate_for_internal_transaction": 1})
 	def test_internal_delivery_takes_the_outgoing_fifo_rate(self):
 		from erpnext.stock.doctype.item.test_item import make_item
 		from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry

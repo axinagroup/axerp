@@ -2836,9 +2836,7 @@ class TestDeliveryNote(AXERPTestSuite):
 
 		self.assertEqual(len(get_serial_nos_from_bundle(dn.packed_items[0].serial_and_batch_bundle)), 2)
 
-	@AXERPTestSuite.change_settings(
-		"Stock Settings", {"auto_create_serial_and_batch_bundle_for_outward": 1}
-	)
+	@AXERPTestSuite.change_settings("Stock Settings", {"auto_create_serial_and_batch_bundle_for_outward": 1})
 	def test_packed_item_incoming_rate_is_of_the_batch_picked_on_submit(self):
 		bundle = make_bundle_received_at_two_rates(
 			{"has_batch_no": 1, "create_new_batch": 1, "batch_number_series": "DNPBR-.#####"}
@@ -2856,9 +2854,7 @@ class TestDeliveryNote(AXERPTestSuite):
 					frappe.db.get_value("Packed Item", dn.packed_items[0].name, "incoming_rate"), 10
 				)
 
-	@AXERPTestSuite.change_settings(
-		"Stock Settings", {"auto_create_serial_and_batch_bundle_for_outward": 1}
-	)
+	@AXERPTestSuite.change_settings("Stock Settings", {"auto_create_serial_and_batch_bundle_for_outward": 1})
 	def test_packed_item_incoming_rate_of_serial_nos_valued_as_a_pool(self):
 		bundle = make_bundle_received_at_two_rates(
 			{

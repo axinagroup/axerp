@@ -887,9 +887,7 @@ class TestGetItemDetail(AXERPTestSuite):
 	@AXERPTestSuite.change_settings(
 		"Selling Settings", {"maintain_same_sales_rate": 1, "maintain_same_rate_action": "Stop"}
 	)
-	@AXERPTestSuite.change_settings(
-		"Stock Settings", {"auto_create_serial_and_batch_bundle_for_outward": 1}
-	)
+	@AXERPTestSuite.change_settings("Stock Settings", {"auto_create_serial_and_batch_bundle_for_outward": 1})
 	def test_auto_picked_batch_keeps_sales_order_rate(self):
 		from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
 		from erpnext.selling.doctype.sales_order.test_sales_order import make_sales_order

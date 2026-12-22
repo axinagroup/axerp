@@ -3829,9 +3829,7 @@ class TestSubcontractingReceipt(AXERPTestSuite):
 
 		self.assertRaises(frappe.ValidationError, scr.submit)
 
-	@AXERPTestSuite.change_settings(
-		"Stock Settings", {"auto_create_serial_and_batch_bundle_for_outward": 1}
-	)
+	@AXERPTestSuite.change_settings("Stock Settings", {"auto_create_serial_and_batch_bundle_for_outward": 1})
 	def test_disabled_batch_of_auto_picked_serial_raw_material_cannot_be_consumed(self):
 		set_backflush_based_on("BOM")
 
