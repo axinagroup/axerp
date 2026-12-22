@@ -22,7 +22,7 @@ jobs:
       || contains(github.event.pull_request.labels.*.name, 'run CI')
       || (github.event.pull_request.user.login == 'mergify[bot]' && startsWith(github.head_ref, 'mergify/merge-queue/'))
       || (startsWith(github.base_ref, 'version-') && !endsWith(github.base_ref, '-hotfix')))
-    runs-on: erpnext-arc-patch
+    runs-on: ubuntu-latest
     timeout-minutes: 60
 
     name: Patch Test

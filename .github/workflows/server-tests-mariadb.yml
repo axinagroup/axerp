@@ -59,7 +59,7 @@ jobs:
     # Dedicated scale set (fat cpu request) so the build+reinstall runs at full speed, uncontended
     # by the many thin test shards. Same CI image + /home/ci path + 127.0.0.1 DB as the shards,
     # so the packaged bench (and its venv) transplants cleanly.
-    runs-on: erpnext-arc-setup
+    runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
       CI_DB_DATADIR: /home/ci/db-ram/data
@@ -152,7 +152,7 @@ jobs:
   test:
     name: Python Unit Tests
     needs: setup
-    runs-on: erpnext-arc
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     container:
       image: ghcr.io/frappe/erpnext-ci-mariadb:py3.14-node24-mariadb11.8
