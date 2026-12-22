@@ -22,6 +22,7 @@ from frappe.utils import (
 from frappe.utils.nestedset import get_descendants_of
 
 from erpnext.accounts.report.utils import validate_date_range
+from erpnext.manufacturing.doctype.sales_forecast.sales_forecast import get_forecast_period
 from erpnext.stock.get_item_details import get_conversion_factor
 
 
@@ -43,7 +44,7 @@ class MaterialRequirementsPlanningReport:
 		self.fg_items = []
 		self.rm_items = []
 		self.dates = self.get_dates()
-		self.mps_data = self.get_mps_data()
+		self.mps_data = self.get_mps_data(self.filters.from_date, self.filters.to_date)
 		items = self.get_items_from_mps(self.mps_data)
 		self.update_sales_forecast_data()
 
@@ -492,8 +493,8 @@ class MaterialRequirementsPlanningReport:
 			if not row.sales_forecast_qty:
 				row.sales_forecast_qty = 0
 
-			row.demand_qty = max(flt(row.planned_qty), flt(row.sales_forecast_qty))
-			row.planned_qty = max(flt(row.planned_qty), flt(row.sales_forecast_qty))
+			row.demand_qty = flt(row.planned_qty) + flt(row.sales_forecast_qty)
+			row.planned_qty = row.demand_qty
 			if row.get("is_adhoc"):
 				row.planned_qty += row.adhoc_qty
 
@@ -512,10 +513,19 @@ class MaterialRequirementsPlanningReport:
 				row.capacity = get_item_capacity(row.item_code, self.filters.bucket_size)
 
 			self.set_lead_time(row)
+			# the MPS row, or the sales order or forecast demand of that item and date
+			row.row_id = (
+				row.name or f"{row.item_code}/{row.delivery_date}/{'so' if row.is_adhoc else 'forecast'}"
+			)
 			data.append(row)
 			if rm_details.raw_materials:
 				self.update_rm_details(
-					rm_details.raw_materials, row.release_date, row.required_qty, rm_details.bom_no, data
+					rm_details.raw_materials,
+					row.release_date,
+					row.required_qty,
+					rm_details.bom_no,
+					data,
+					row.row_id,
 				)
 
 		return data
@@ -798,7 +808,7 @@ class MaterialRequirementsPlanningReport:
 
 		return query.run(as_dict=True)
 
-	def update_rm_details(self, raw_materials, delivery_date, planned_qty, bom_no, data):
+	def update_rm_details(self, raw_materials, delivery_date, planned_qty, bom_no, data, parent_row_id=None):
 		for material in raw_materials:
 			row = frappe._dict(
 				{
@@ -811,6 +821,8 @@ class MaterialRequirementsPlanningReport:
 					"delivery_date": delivery_date,
 					"indent": material.indent + 1,
 					"parent_bom": bom_no,
+					"row_id": f"{parent_row_id}/{material.bom_item}",
+					"parent_row_id": parent_row_id,
 					"bom_no": material.bom_no,
 					"warehouse": self.filters.get("warehouse"),
 					"min_order_qty": flt(material.get("min_order_qty", 0)),
@@ -831,10 +843,15 @@ class MaterialRequirementsPlanningReport:
 
 			if material.raw_materials:
 				self.update_rm_details(
-					material.raw_materials, row.release_date, row.required_qty, material.bom_no, data
+					material.raw_materials,
+					row.release_date,
+					row.required_qty,
+					material.bom_no,
+					data,
+					row.row_id,
 				)
 
-	def get_mps_data(self):
+	def get_mps_data(self, from_date=None, to_date=None):
 		doctype = frappe.qb.DocType("Master Production Schedule")
 		child_doctype = frappe.qb.DocType("Master Production Schedule Item")
 
@@ -856,11 +873,11 @@ class MaterialRequirementsPlanningReport:
 			.orderby(child_doctype.delivery_date)
 		)
 
-		if self.filters.get("from_date"):
-			query = query.where(child_doctype.delivery_date >= self.filters.from_date)
+		if from_date:
+			query = query.where(child_doctype.delivery_date >= from_date)
 
-		if self.filters.get("to_date"):
-			query = query.where(child_doctype.delivery_date <= self.filters.to_date)
+		if to_date:
+			query = query.where(child_doctype.delivery_date <= to_date)
 
 		fields = {
 			"parent_warehouse": self.filters.get("warehouse"),
@@ -954,6 +971,7 @@ class MaterialRequirementsPlanningReport:
 			"BOM",
 			filters=[["BOM Item", "parent", "=", bom_no], ["BOM", "docstatus", "=", 1]],
 			fields=[
+				"`tabBOM Item`.`name` as bom_item",
 				"`tabBOM Item`.`item_code`",
 				"`tabBOM Item`.`stock_qty`",
 				"`tabBOM`.quantity as parent_qty",
@@ -1177,6 +1195,11 @@ class MaterialRequirementsPlanningReport:
 		end_of_week = input_date + timedelta(days=(6 - input_date.weekday()))
 		return end_of_week.strftime("%Y-%m-%d")
 
+	def is_in_date_range(self, date):
+		if self.filters.from_date and date < getdate(self.filters.from_date):
+			return False
+		return not (self.filters.to_date and date > getdate(self.filters.to_date))
+
 	def get_sales_forecast_data(self):
 		forecast_doc = frappe.qb.DocType("Sales Forecast")
 		doctype = frappe.qb.DocType("Sales Forecast Item")
@@ -1202,7 +1225,8 @@ class MaterialRequirementsPlanningReport:
 			query = query.where(forecast_doc.name == forecast)
 
 		if self.filters.from_date:
-			query = query.where(doctype.delivery_date >= self.filters.from_date)
+			# a period that starts in the month before From Date still runs into it
+			query = query.where(doctype.delivery_date >= add_months(self.filters.from_date, -1))
 
 		if self.filters.to_date:
 			query = query.where(doctype.delivery_date <= self.filters.to_date)
@@ -1219,8 +1243,39 @@ class MaterialRequirementsPlanningReport:
 			query = query.where(doctype.item_code == self.filters.item_code)
 
 		sales_data = query.run(as_dict=True)
+		self.consume_forecast(sales_data)
+		sales_data = [row for row in sales_data if flt(row.qty, self.qty_precision)]
 
-		return convert_to_daily_bucket_data(sales_data)
+		return [
+			row
+			for row in convert_to_daily_bucket_data(sales_data)
+			if self.is_in_date_range(row.delivery_date)
+		]
+
+	def consume_forecast(self, forecast_rows):
+		"""Let the MPS demand of a forecast period use up that period's forecast."""
+		if not forecast_rows:
+			return
+
+		periods = [get_forecast_period(row) for row in forecast_rows]
+		# the whole period counts, even the days outside the report dates
+		mps_data = self.get_mps_data(min(start for start, _ in periods), max(end for _, end in periods))
+
+		demand_by_item = {}
+		for row in mps_data:
+			demand = frappe._dict(date=getdate(row.delivery_date), qty=flt(row.planned_qty))
+			demand_by_item.setdefault(row.item_code, []).append(demand)
+
+		# periods that end first go first, so overlapping periods use up as much demand as they can
+		rows_by_period_end = sorted(
+			zip(forecast_rows, periods, strict=True), key=lambda pair: (pair[1][1], pair[1][0])
+		)
+		for row, (start_date, end_date) in rows_by_period_end:
+			for demand in demand_by_item.get(row.item_code, []):
+				if start_date <= demand.date < end_date:
+					consumed_qty = min(row.qty, demand.qty)
+					row.qty -= consumed_qty
+					demand.qty -= consumed_qty
 
 
 def get_stock_reserved_for_work_orders(items, warehouses=None):
@@ -1380,41 +1435,21 @@ def convert_to_daily_bucket_data(data):
 	bucketed_data = []
 
 	for row in data:
-		if row.frequency == "Monthly":
-			# Convert monthly data to daily buckets
-			start_date = get_first_day(row.delivery_date)
-			no_of_days = days_diff(add_months(start_date, 1), start_date)
-
-			for i in range(no_of_days):  # Assuming 30 days in a month
-				bucketed_data.append(
-					frappe._dict(
-						{
-							"frequency": "Daily",
-							"item_code": row.item_code,
-							"delivery_date": add_days(start_date, i),
-							"sales_forecast": row.sales_forecast,
-							"stock_uom": row.stock_uom,
-							"qty": row.qty / no_of_days,  # Assuming equal distribution across days
-						}
-					)
+		start_date, end_date = get_forecast_period(row)
+		no_of_days = days_diff(end_date, start_date)
+		for i in range(no_of_days):
+			bucketed_data.append(
+				frappe._dict(
+					{
+						"frequency": "Daily",
+						"item_code": row.item_code,
+						"delivery_date": add_days(start_date, i),
+						"sales_forecast": row.sales_forecast,
+						"stock_uom": row.stock_uom,
+						"qty": row.qty / no_of_days,
+					}
 				)
-
-		elif row.frequency == "Weekly":
-			# Convert weekly data to daily buckets
-			start_date = getdate(row.delivery_date)
-			for i in range(7):
-				bucketed_data.append(
-					frappe._dict(
-						{
-							"frequency": "Daily",
-							"item_code": row.item_code,
-							"delivery_date": add_days(start_date, i),
-							"sales_forecast": row.sales_forecast,
-							"stock_uom": row.stock_uom,
-							"qty": row.qty / 7,  # Assuming equal distribution across days
-						}
-					)
-				)
+			)
 
 	return bucketed_data
 
@@ -1546,6 +1581,7 @@ def get_purchase_order_item(item, warehouse=None):
 
 
 def make_work_orders(work_orders, company, warehouse=None, mps=None):
+	parents_of_sub_assemblies = {item.parent_row_id for item in work_orders if item.parent_row_id}
 	for item in work_orders:
 		uom = get_item_uom(item.item_code).stock_uom
 		if is_whole_number(uom):
@@ -1557,6 +1593,9 @@ def make_work_orders(work_orders, company, warehouse=None, mps=None):
 		wo.company = company
 		wo.qty = item.required_qty
 		wo.mps = mps
+		if item.row_id in parents_of_sub_assemblies:
+			# the sub-assembly's own work order plans its materials
+			wo.use_multi_level_bom = 0
 		wo.stock_uom = uom
 		wo.wip_warehouse = item.default_warehouse
 		wo.fg_warehouse = warehouse or item.default_warehouse

@@ -7,7 +7,7 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt, get_link_to_form, parse_json
 
-from erpnext.stock.utils import get_valuation_method
+from erpnext.stock.utils import get_stock_value_precision, get_valuation_method
 
 SLE_FIELDS = (
 	"name",
@@ -52,18 +52,17 @@ def get_stock_ledger_entries(filters):
 	)
 
 
-def add_invariant_check_fields(sles, filters):
-	balance_qty = 0.0
-	balance_stock_value = 0.0
+def add_invariant_check_fields(sles, filters, opening_sle=None):
+	opening_sle = opening_sle or frappe._dict()
+	balance_qty = flt(opening_sle.qty_after_transaction)
+	balance_stock_value = flt(opening_sle.stock_value)
 
 	company = frappe.get_cached_value("Warehouse", filters.warehouse, "company")
 	valuation_method = get_valuation_method(filters.item_code, company)
 
 	incorrect_idx = None
 	float_precision = cint(frappe.db.get_single_value("System Settings", "float_precision")) or 3
-	currency_precision = (
-		cint(frappe.db.get_single_value("System Settings", "currency_precision")) or float_precision
-	)
+	currency_precision = get_stock_value_precision()
 	for idx, sle in enumerate(sles):
 		if sle.batch_no:
 			sle.use_batchwise_valuation = frappe.db.get_value(

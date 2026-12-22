@@ -68,6 +68,14 @@ class TestCustomer(AXERPTestSuite):
 		self.assertNotEqual(flt(quotation.conversion_rate), 0.0)
 		self.assertEqual(flt(quotation.conversion_rate), rate)
 
+	def test_primary_address_text_follows_primary_address(self):
+		address = frappe.db.get_value("Address", {"address_title": "_Test Billing Address Title"})
+		customer = frappe.get_doc("Customer", "_Test Customer 2")
+		customer.customer_primary_address = address
+		customer.save()
+
+		self.assertIn("Address line 1", customer.primary_address)
+
 	def test_buying_price_list_cannot_be_customer_default(self):
 		customer = frappe.get_doc(
 			{
@@ -311,6 +319,23 @@ class TestCustomer(AXERPTestSuite):
 		frappe.db.set_value("Customer", sales_invoice.customer, "on_hold", 1)
 
 		make_sales_return(sales_invoice.name).submit()
+
+	def test_is_consolidated_key_does_not_skip_blocked_customer_check(self):
+		"""Only POS consolidation may skip the blocked customer check."""
+		from erpnext.accounts.doctype.sales_invoice.test_sales_invoice import create_sales_invoice
+		from erpnext.selling.doctype.sales_order.test_sales_order import make_sales_order
+
+		frappe.db.set_value("Customer", "_Test Customer", "on_hold", 1)
+
+		sales_order = make_sales_order(do_not_save=True)
+		sales_order.is_consolidated = 1
+		self.assertRaisesRegex(
+			frappe.ValidationError, "is blocked", sales_order.ensure_customer_is_not_blocked
+		)
+
+		sales_invoice = create_sales_invoice(do_not_save=True)
+		sales_invoice.is_consolidated = 1
+		self.assertRaisesRegex(frappe.ValidationError, "is blocked", sales_invoice.insert)
 
 	def test_duplicate_customer(self):
 		if not frappe.db.get_value("Customer", "_Test Customer 1"):

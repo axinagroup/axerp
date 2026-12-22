@@ -118,6 +118,7 @@ frappe.ui.form.on("Work Order", {
 		if (frm.doc.docstatus == 0 && frm.doc.bom_no) {
 			frappe.call({
 				method: "erpnext.manufacturing.doctype.work_order.work_order.check_if_scrap_warehouse_mandatory",
+				type: "GET",
 				args: {
 					bom_no: frm.doc.bom_no,
 				},
@@ -277,7 +278,7 @@ frappe.ui.form.on("Work Order", {
 
 	has_unreserved_stock(frm) {
 		let has_unreserved_stock = frm.doc.required_items.some(
-			(item) => flt(item.required_qty) > flt(item.stock_reserved_qty)
+			(item) => erpnext.stock_reservation.get_work_order_unreserved_qty(item) > 0
 		);
 
 		return has_unreserved_stock;
@@ -296,11 +297,19 @@ frappe.ui.form.on("Work Order", {
 
 	add_custom_button_to_return_components: function (frm) {
 		if (frm.doc.docstatus === 1 && ["Closed", "Completed"].includes(frm.doc.status)) {
-			let non_consumed_items = frm.doc.required_items.filter((d) => {
-				return flt(d.consumed_qty) < flt(d.transferred_qty - d.returned_qty);
+			// per item, since rows of one item split transfers by warehouse but consumption by required qty
+			let pending_qty_by_item = {};
+			frm.doc.required_items.forEach((d) => {
+				// consumed_qty already includes returned_qty
+				pending_qty_by_item[d.item_code] =
+					flt(pending_qty_by_item[d.item_code]) + flt(d.transferred_qty) - flt(d.consumed_qty);
 			});
 
-			if (non_consumed_items && non_consumed_items.length) {
+			let has_pending_qty = Object.values(pending_qty_by_item).some(
+				(qty) => flt(qty, precision("transferred_qty", frm.doc.required_items[0])) > 0
+			);
+
+			if (has_pending_qty) {
 				frm.add_custom_button(__("Return Components"), function () {
 					frm.trigger("create_stock_return_entry");
 				});
@@ -605,6 +614,7 @@ frappe.ui.form.on("Work Order", {
 		if (frm.doc.production_item) {
 			frappe.call({
 				method: "erpnext.manufacturing.doctype.work_order.work_order.get_item_details",
+				type: "QUERY",
 				args: {
 					item: frm.doc.production_item,
 					project: frm.doc.project,
@@ -699,6 +709,7 @@ frappe.ui.form.on("Work Order Item", {
 		} else if (row.source_warehouse) {
 			frappe.call({
 				method: "erpnext.stock.utils.get_latest_stock_qty",
+				type: "GET",
 				args: {
 					item_code: row.item_code,
 					warehouse: row.source_warehouse,
@@ -721,6 +732,7 @@ frappe.ui.form.on("Work Order Item", {
 		if (row.item_code) {
 			frappe.call({
 				method: "erpnext.stock.doctype.item.item.get_item_details",
+				type: "GET",
 				args: {
 					item_code: row.item_code,
 					company: frm.doc.company,
@@ -819,8 +831,9 @@ erpnext.work_order = {
 					frm.doc.skip_transfer || frm.doc.transfer_material_against == "Job Card" ? 0 : 1;
 
 				if (show_start_btn) {
+					const target_ratio = erpnext.work_order.get_target_qty(frm) / flt(frm.doc.qty);
 					let pending_to_transfer = frm.doc.required_items.some(
-						(item) => flt(item.transferred_qty) < flt(item.required_qty)
+						(item) => flt(item.transferred_qty) < flt(item.required_qty) * target_ratio
 					);
 
 					let transfer_extra_materials_percentage =
@@ -828,7 +841,9 @@ erpnext.work_order = {
 					let allowed_qty = 0;
 					let transfer_extra_materials = false;
 					if (!pending_to_transfer && transfer_extra_materials_percentage) {
-						allowed_qty = frm.doc.qty + (transfer_extra_materials_percentage / 100) * frm.doc.qty;
+						allowed_qty =
+							erpnext.work_order.get_target_qty(frm) +
+							(transfer_extra_materials_percentage / 100) * frm.doc.qty;
 
 						if (allowed_qty > frm.doc.material_transferred_for_manufacturing) {
 							transfer_extra_materials = true;
@@ -845,10 +860,14 @@ erpnext.work_order = {
 							erpnext.work_order.make_material_request(frm);
 						});
 
-						var start_btn = frm.add_custom_button(__("Start"), function () {
-							erpnext.work_order.make_se(frm, "Material Transfer for Manufacture");
-						});
-						start_btn.addClass("btn-primary");
+						frm.add_custom_button(
+							__("Start"),
+							function () {
+								erpnext.work_order.make_se(frm, "Material Transfer for Manufacture");
+							},
+							null,
+							"primary"
+						);
 					} else if (transfer_extra_materials && allowed_qty) {
 						let qty =
 							allowed_qty -
@@ -925,17 +944,21 @@ erpnext.work_order = {
 
 				if (!frm.doc.skip_transfer) {
 					if (flt(doc.material_transferred_for_manufacturing) > 0) {
-						if (flt(doc.produced_qty) < flt(doc.material_transferred_for_manufacturing)) {
-							frm.has_finish_btn = true;
-
-							let finish_btn = frm.add_custom_button(__("Finish"), function () {
-								erpnext.work_order.make_se(frm, "Manufacture");
-							});
-
-							if (doc.material_transferred_for_manufacturing >= doc.qty) {
-								// all materials transferred for manufacturing, make this primary
-								finish_btn.addClass("btn-primary");
-							}
+						const remaining_qty = flt(
+							flt(doc.material_transferred_for_manufacturing) -
+								flt(doc.produced_qty) -
+								flt(doc.process_loss_qty),
+							precision("qty")
+						);
+						if (remaining_qty > 0) {
+							frm.add_custom_button(
+								__("Finish"),
+								function () {
+									erpnext.work_order.make_se(frm, "Manufacture");
+								},
+								null,
+								doc.material_transferred_for_manufacturing >= doc.qty ? "primary" : "default"
+							);
 						} else if (frm.doc.__onload && frm.doc.__onload.overproduction_percentage) {
 							let allowance_percentage = frm.doc.__onload.overproduction_percentage;
 
@@ -952,10 +975,14 @@ erpnext.work_order = {
 					}
 				} else {
 					if (flt(doc.produced_qty) < flt(doc.qty)) {
-						let finish_btn = frm.add_custom_button(__("Finish"), function () {
-							erpnext.work_order.make_se(frm, "Manufacture");
-						});
-						finish_btn.addClass("btn-primary");
+						frm.add_custom_button(
+							__("Finish"),
+							function () {
+								erpnext.work_order.make_se(frm, "Manufacture");
+							},
+							null,
+							"primary"
+						);
 					}
 				}
 			}
@@ -1022,6 +1049,7 @@ erpnext.work_order = {
 			let company = frm.doc.company;
 			frappe.call({
 				method: "erpnext.manufacturing.doctype.work_order.work_order.get_default_warehouse",
+				type: "GET",
 				args: {
 					company: company,
 				},
@@ -1042,16 +1070,23 @@ erpnext.work_order = {
 			return flt(frm.doc.produced_qty - frm.doc.disassembled_qty);
 		}
 
+		const target_qty = erpnext.work_order.get_target_qty(frm);
 		if (frm.doc.skip_transfer) {
-			max = flt(frm.doc.qty) - flt(frm.doc.produced_qty);
+			max = target_qty - flt(frm.doc.produced_qty);
 		} else {
 			if (purpose === "Manufacture") {
 				max = flt(frm.doc.material_transferred_for_manufacturing) - flt(frm.doc.produced_qty);
 			} else {
-				max = flt(frm.doc.qty) - flt(frm.doc.material_transferred_for_manufacturing);
+				max = target_qty - flt(frm.doc.material_transferred_for_manufacturing);
 			}
 		}
 		return flt(max, precision("qty"));
+	},
+
+	get_target_qty: (frm) => {
+		const lost_qty_to_make =
+			frm.doc.complete_work_order_based_on === "Manufactured Qty" ? flt(frm.doc.process_loss_qty) : 0;
+		return flt(frm.doc.qty) + lost_qty_to_make;
 	},
 
 	get_pending_operation_process_loss: (frm) => {
@@ -1113,7 +1148,8 @@ erpnext.work_order = {
 					if (se_name) {
 						qty = await frappe.xcall(
 							"erpnext.manufacturing.doctype.work_order.work_order.get_disassembly_available_qty",
-							{ stock_entry_name: se_name }
+							{ stock_entry_name: se_name },
+							"GET"
 						);
 					}
 
@@ -1140,6 +1176,15 @@ erpnext.work_order = {
 		});
 	},
 
+	get_allowance_percentage: (frm, purpose) => {
+		// same as the server: transfers use Transfer Extra %, falling back to Overproduction %
+		const overproduction = flt(frm.doc.__onload?.overproduction_percentage);
+		if (purpose === "Material Transfer for Manufacture") {
+			return flt(frm.doc.__onload?.transfer_extra_materials_percentage) || overproduction;
+		}
+		return overproduction;
+	},
+
 	show_prompt_for_qty_input: function (frm, purpose, { qty, additional_transfer_entry, target } = {}) {
 		let max = qty == null ? this.get_max_transferable_qty(frm, purpose) : qty;
 		if (purpose === "Manufacture") {
@@ -1147,9 +1192,9 @@ erpnext.work_order = {
 		}
 		// a passed qty is already the caller's cap
 		const allowance =
-			qty == null ? (flt(frm.doc.qty) * flt(frm.doc.__onload?.overproduction_percentage)) / 100 : 0;
+			qty == null ? (flt(frm.doc.qty) * this.get_allowance_percentage(frm, purpose)) / 100 : 0;
 		const allowed_qty = flt(max + allowance, precision("qty"));
-		// only the overproduction allowance may be left
+		// only the allowance may be left
 		const default_qty = max || allowed_qty;
 		const pending_process_loss =
 			purpose === "Manufacture" ? this.get_pending_operation_process_loss(frm) : 0;

@@ -3,6 +3,7 @@
 
 
 import json
+from collections import defaultdict
 from typing import Literal
 
 import frappe
@@ -29,6 +30,7 @@ from erpnext.buying.utils import check_on_hold_or_closed_status, get_qty_to_orde
 from erpnext.controllers.mapper import get_qty_already_mapped
 from erpnext.controllers.selling_controller import SellingController
 from erpnext.manufacturing.doctype.blanket_order.blanket_order import (
+	clear_unticked_blanket_orders,
 	validate_against_blanket_order,
 )
 from erpnext.manufacturing.doctype.production_plan.production_plan import (
@@ -56,6 +58,9 @@ from erpnext.stock.get_item_details import (
 	get_price_list_rate,
 )
 from erpnext.stock.stock_balance import get_reserved_qty, update_bin_qty
+from erpnext.subcontracting.doctype.subcontracting_bom.subcontracting_bom import (
+	sync_service_and_finished_good_qty,
+)
 
 form_grid_templates = {"items": "templates/form_grid/item_grid.html"}
 
@@ -231,6 +236,9 @@ class SalesOrder(SellingController):
 				"target_field": "ordered_qty",
 				"target_ref_field": "stock_qty",
 				"source_field": "stock_qty",
+				# a quotation is a price offer, so the customer may order more than quoted
+				"validate_overflow": False,
+				"warn_on_overflow": True,
 			}
 		]
 
@@ -279,11 +287,14 @@ class SalesOrder(SellingController):
 		return result
 
 	def before_validate(self):
+		sync_service_and_finished_good_qty(self)
 		self.set_has_unit_price_items()
 		self.flags.allow_zero_qty = self.has_unit_price_items
+		clear_unticked_blanket_orders(self)
 
 	def validate(self):
 		super().validate()
+		self.reset_skip_delivery_note()
 		self.validate_delivery_date()
 		self.validate_proj_cust()
 		self.validate_po()
@@ -295,6 +306,8 @@ class SalesOrder(SellingController):
 		self.validate_reserved_stock()
 		self.validate_serial_no_based_delivery()
 		validate_against_blanket_order(self)
+		if self.docstatus.is_draft():
+			self.warn_about_overflow()
 		validate_inter_company_party(
 			self.doctype, self.customer, self.company, self.inter_company_order_reference
 		)
@@ -354,6 +367,17 @@ class SalesOrder(SellingController):
 	def enable_auto_reserve_stock(self):
 		if self.is_new() and frappe.get_single_value("Stock Settings", "auto_reserve_stock"):
 			self.reserve_stock = 1
+
+	def reset_skip_delivery_note(self):
+		"""Clear the flag carried over when the order type changes from Maintenance."""
+		previous = self.get_doc_before_save()
+		if (
+			previous
+			and previous.skip_delivery_note
+			and previous.order_type == "Maintenance"
+			and self.order_type != "Maintenance"
+		):
+			self.skip_delivery_note = 0
 
 	def set_has_unit_price_items(self):
 		"""
@@ -511,6 +535,9 @@ class SalesOrder(SellingController):
 			}
 		)
 
+		self.validate_maintain_same_rate()
+
+	def validate_maintain_same_rate(self):
 		if cint(frappe.get_single_value("Selling Settings", "maintain_same_sales_rate")):
 			self.validate_rate_with_reference_doc([["Quotation", "prevdoc_docname", "quotation_item"]])
 
@@ -634,14 +661,20 @@ class SalesOrder(SellingController):
 	def on_trash(self):
 		self.delete_delivery_schedule_items()
 
-	def update_project(self):
+	def update_project(self, previous_projects: set[str] | None = None):
+		"""Refresh the sales amount of every project the order names, and of `previous_projects`: the
+		ones it named before an update after submit."""
 		if frappe.get_single_value("Selling Settings", "sales_update_frequency") != "Each Transaction":
 			return
 
-		if self.project:
-			project = frappe.get_lazy_doc("Project", self.project)
+		for name in self.get_projects() | (previous_projects or set()):
+			project = frappe.get_lazy_doc("Project", name)
 			project.update_sales_amount()
 			project.db_update()
+
+	def get_projects(self) -> set[str]:
+		"""The order's project and the projects its rows name."""
+		return {project for project in (self.project, *(row.project for row in self.items)) if project}
 
 	def check_credit_limit(self):
 		if not is_sales_order_credit_check_bypassed(self.customer, self.company):
@@ -687,7 +720,9 @@ class SalesOrder(SellingController):
 		if status == "Draft" and self.docstatus == 1:
 			self.check_credit_limit()
 		self.update_reserved_qty()
-		self.update_subcontracting_order_status()
+		# hold and reopen leave the inward orders as they are: a user may have closed them on purpose
+		if status == "Closed":
+			self.close_inward_orders()
 		self.notify_update()
 		clear_doctype_notifications(self)
 		self.update_blanket_order()
@@ -701,7 +736,7 @@ class SalesOrder(SellingController):
 				)
 			)
 
-	def update_subcontracting_order_status(self):
+	def close_inward_orders(self):
 		from erpnext.subcontracting.doctype.subcontracting_inward_order.subcontracting_inward_order import (
 			set_subcontracting_inward_order_status as update_scio_status,
 		)
@@ -710,7 +745,7 @@ class SalesOrder(SellingController):
 			for scio in frappe.get_all(
 				"Subcontracting Inward Order", {"sales_order": self.name, "docstatus": 1}, pluck="name"
 			):
-				update_scio_status(scio, "Closed" if self.status == "Closed" else None)
+				update_scio_status(scio, "Closed")
 
 	def update_reserved_qty(self, so_item_rows=None):
 		"""update requested qty (before ordered_qty is updated)"""
@@ -727,11 +762,11 @@ class SalesOrder(SellingController):
 
 		for d in self.get("items"):
 			if (not so_item_rows or d.name in so_item_rows) and not d.delivered_by_supplier:
-				if self.has_product_bundle(d.item_code):
-					for p in self.get("packed_items"):
-						if p.parent_detail_docname == d.name and p.parent_item == d.item_code:
-							_valid_for_reserve(p.item_code, p.warehouse)
-				else:
+				# the order's own packed rows, as the bundle may since be disabled
+				packed_items = [p for p in self.get("packed_items") if p.parent_detail_docname == d.name]
+				for p in packed_items:
+					_valid_for_reserve(p.item_code, p.warehouse)
+				if not packed_items:
 					_valid_for_reserve(d.item_code, d.warehouse)
 
 		for item_code, warehouse in item_wh_list:
@@ -739,6 +774,9 @@ class SalesOrder(SellingController):
 
 	def on_update_after_submit(self):
 		self.check_credit_limit()
+		# a row's project can change after submit
+		doc_before_save = self.get_doc_before_save()
+		self.update_project(doc_before_save.get_projects() if doc_before_save else None)
 
 	def before_update_after_submit(self):
 		super().before_update_after_submit()
@@ -817,6 +855,21 @@ class SalesOrder(SellingController):
 				)
 
 		self.db_set("per_picked", flt(per_picked), update_modified=False)
+
+	def update_billing_percentage(self, update_modified=True):
+		self._update_percent_field(
+			{
+				"target_dt": "Sales Order Item",
+				"target_parent_dt": "Sales Order",
+				"target_parent_field": "per_billed",
+				"target_ref_field": "amount",
+				"target_field": "billed_amt",
+				"status_field": "billing_status",
+				"keyword": "Billed",
+				"name": self.name,
+			},
+			update_modified,
+		)
 
 	def set_indicator(self):
 		"""Set indicator for portal"""
@@ -1171,11 +1224,12 @@ def get_unreserved_qty(item: object, reserved_qty_details: dict) -> float:
 
 	existing_reserved_qty = reserved_qty_details.get(item.name, 0)
 	if item.get("delivered_qty") is not None:
-		return (
+		unreserved_qty = (
 			item.stock_qty
 			- flt(item.delivered_qty) * item.get("conversion_factor", 1)
 			- existing_reserved_qty
 		)
+		precision = item.precision("stock_qty")
 	else:
 		stock_qty, delivered_qty, conversion_factor = frappe.get_value(
 			"Sales Order Item",
@@ -1186,7 +1240,11 @@ def get_unreserved_qty(item: object, reserved_qty_details: dict) -> float:
 			item.qty / stock_qty
 		)  # ratio of packed item qty to main item qty in product bundle
 		delivered_qty = delivered_qty * conversion_factor * bundle_conversion_factor
-		return item.qty - delivered_qty - existing_reserved_qty
+		unreserved_qty = item.qty - delivered_qty - existing_reserved_qty
+		precision = item.precision("qty")
+
+	# a residue below stock qty precision, as a fractional conversion factor leaves, is not unreserved
+	return unreserved_qty if flt(unreserved_qty, precision) > 0 else 0
 
 
 def get_list_context(context=None):
@@ -1685,7 +1743,7 @@ def make_sales_invoice(
 		set_missing_values(source, target)
 		# Get the advance paid Journal Entries in Sales Invoice Advance
 		if target.get("allocate_advances_automatically"):
-			target.set_advances()
+			target._set_advances()
 
 		make_packing_list(target)
 		set_serial_batch_for_bundle_reservation(
@@ -1904,8 +1962,13 @@ def get_events(start, end, filters=None):
 	:param filters: Filters (JSON).
 	"""
 	from frappe.desk.calendar import get_event_conditions
+	from frappe.desk.reportview import get_match_cond
+
+	if frappe.only_has_select_perm("Sales Order"):
+		frappe.throw(_("Not permitted"), frappe.PermissionError)
 
 	conditions = get_event_conditions("Sales Order", filters)
+	match_conditions = get_match_cond("Sales Order")
 
 	data = frappe.db.sql(
 		f"""
@@ -1921,6 +1984,7 @@ def get_events(start, end, filters=None):
 			and (`tabSales Order Item`.delivery_date between %(start)s and %(end)s)
 			and `tabSales Order`.docstatus < 2
 			{conditions}
+			{match_conditions}
 		""",
 		{"start": start, "end": end},
 		as_dict=True,
@@ -1994,7 +2058,7 @@ def make_purchase_order(source_name, selected_items=None, target_doc=None):
 		target.run_method("calculate_taxes_and_totals")
 
 	def update_item(source, target, source_parent):
-		target.schedule_date = source.delivery_date
+		target.schedule_date = max(getdate(source.delivery_date or nowdate()), getdate(nowdate()))
 		target.qty = qty_to_order[source.name]
 		target.stock_qty = target.qty * flt(source.conversion_factor)
 		target.project = source_parent.project
@@ -2116,7 +2180,9 @@ def set_delivery_date(items, sales_order):
 
 	for item in items:
 		if item.product_bundle:
-			item.schedule_date = delivery_by_item[item.product_bundle]
+			item.schedule_date = max(
+				getdate(delivery_by_item.get(item.product_bundle) or nowdate()), getdate(nowdate())
+			)
 
 
 def is_product_bundle(item_code):
@@ -2160,6 +2226,8 @@ def make_work_orders(items: str, sales_order: str, company: str, project: str | 
 @frappe.whitelist()
 def make_production_plan(source_name, target_doc=None):
 	sales_order = frappe.get_doc("Sales Order", source_name)
+	sales_order.check_permission("read")
+	frappe.has_permission("Production Plan", "create", throw=True)
 
 	production_plan = frappe.new_doc(
 		"Production Plan",
@@ -2275,6 +2343,16 @@ def create_pick_list(source_name: str, target_doc: str | dict | Document | None 
 
 	source_doc = frappe.get_doc("Sales Order", source_name)
 	so_items = {row.name: row for row in source_doc.items}
+	qty_delivered_by_pick_lists = get_qty_delivered_by_pick_lists(source_name)
+	component_rows = defaultdict(list)
+	for packed_item in source_doc.packed_items:
+		component_rows[(packed_item.parent_detail_docname, packed_item.item_code)].append(packed_item)
+
+	precision = frappe.get_precision("Pick List Item", "stock_qty")
+
+	def get_qty_to_pick(stock_qty, picked_qty, delivered_without_pick_list) -> float:
+		# a pick list's delivery is in its picked qty already, so only a delivery without one is added
+		return flt(stock_qty - flt(picked_qty) - max(delivered_without_pick_list, 0), precision)
 
 	def should_pick_packed_item(packed_item) -> bool:
 		# a bundle component is pickable only while its parent row is warehouse-delivered and has qty left
@@ -2283,23 +2361,38 @@ def create_pick_list(source_name: str, target_doc: str | dict | Document | None 
 			parent
 			and parent.delivered_by_supplier != 1
 			and abs(parent.delivered_qty) < abs(parent.qty)
+			and flt(packed_item.qty) > 0
 			and get_packed_qty_to_pick(packed_item, parent) > 0
 		)
 
 	def get_packed_qty_to_pick(packed_item, parent) -> float:
-		# what is left on this component, as components of one bundle can be picked unevenly
+		# rows of a repeated component picked or delivered beyond their qty cover its other rows, in order
+		rows = component_rows[(parent.name, packed_item.item_code)]
+		balances = [get_packed_row_balance(row, parent) for row in rows]
+		surplus = -sum(min(balance, 0) for balance in balances)
+		for row, balance in zip(rows, balances, strict=True):
+			qty_to_pick = max(balance, 0) - surplus
+			if row.name == packed_item.name:
+				return flt(qty_to_pick, precision)
+			surplus = max(-qty_to_pick, 0)
+
+	def get_packed_row_balance(packed_item, parent) -> float:
+		"""Qty left to pick on a component row, below zero if picked or delivered beyond its qty."""
+		# a pick list credits a repeated component's delivery to its rows in order, so a row's
+		# delivery without a pick list is below zero when its pick list rows took another row's share
 		delivered_qty = flt(packed_item.qty) * flt(parent.delivered_qty) / flt(parent.qty)
-		return flt(
-			flt(packed_item.qty) - max(flt(packed_item.picked_qty), delivered_qty),
-			packed_item.precision("qty"),
-		)
+		delivered_without_pick_list = delivered_qty - qty_delivered_by_pick_lists.get(packed_item.name, 0)
+		return flt(packed_item.qty) - flt(packed_item.picked_qty) - delivered_without_pick_list
+
+	def get_item_stock_qty_to_pick(item) -> float:
+		delivered_qty = flt(item.delivered_qty) * flt(item.conversion_factor)
+		delivered_by_pick_lists = qty_delivered_by_pick_lists.get(item.name, 0)
+		return get_qty_to_pick(flt(item.stock_qty), item.picked_qty, delivered_qty - delivered_by_pick_lists)
 
 	def update_item_quantity(source, target, source_parent) -> None:
-		picked_qty = flt(source.picked_qty) / (flt(source.conversion_factor) or 1)
-		qty_to_be_picked = flt(source.qty) - max(picked_qty, flt(source.delivered_qty))
-
-		target.qty = qty_to_be_picked
-		target.stock_qty = qty_to_be_picked * flt(source.conversion_factor)
+		# worked out in stock UOM, as a remainder rounded in the order's UOM may not convert to whole units
+		target.stock_qty = get_item_stock_qty_to_pick(source)
+		target.qty = target.stock_qty / (flt(source.conversion_factor) or 1)
 
 		# update available qty
 		bin_details = _get_bin_details(source.item_code, source.warehouse, source_parent.company)
@@ -2315,6 +2408,7 @@ def create_pick_list(source_name: str, target_doc: str | dict | Document | None 
 			abs(item.delivered_qty) < abs(item.qty)
 			and item.delivered_by_supplier != 1
 			and not is_product_bundle(item.item_code)
+			and get_item_stock_qty_to_pick(item) > 0
 		)
 
 	# Don't allow a Pick List to be created against a Sales Order that has reserved stock.
@@ -2356,6 +2450,22 @@ def create_pick_list(source_name: str, target_doc: str | dict | Document | None 
 		doc.set_item_locations()
 
 	return doc
+
+
+def get_qty_delivered_by_pick_lists(sales_order: str) -> dict:
+	"""Stock qty delivered from what submitted pick lists picked, by order row or bundle component row."""
+	delivered_qty = defaultdict(float)
+	for row in frappe.get_all(
+		"Pick List Item",
+		filters={"sales_order": sales_order, "docstatus": 1, "delivered_qty": (">", 0)},
+		fields=["sales_order_item", "product_bundle_item", "picked_qty", "delivered_qty"],
+	):
+		# a delivery beyond the pick, allowed by over delivery allowance, was not picked
+		delivered_qty[row.product_bundle_item or row.sales_order_item] += min(
+			flt(row.delivered_qty), flt(row.picked_qty)
+		)
+
+	return delivered_qty
 
 
 def update_produced_qty_in_so_item(sales_order, sales_order_item):
@@ -2652,10 +2762,11 @@ def get_potentially_billable_sales_orders(
 		ignore_permissions=False,
 	)
 
+	if not query.is_joined(so_item):
+		query = query.inner_join(so_item).on(so_item.parent == so.name)
+
 	return (
-		query.inner_join(so_item)
-		.on(so_item.parent == so.name)
-		.left_join(item)
+		query.left_join(item)
 		.on(item.name == so_item.item_code)
 		.where(get_potentially_billable_item_criterion(so, so_item, item))
 		.distinct()

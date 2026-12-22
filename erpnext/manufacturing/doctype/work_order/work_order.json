@@ -97,6 +97,7 @@
   "section_break_ynih",
   "status",
   "track_semi_finished_goods",
+  "complete_work_order_based_on",
   "column_break_cvuw",
   "amended_from",
   "connections_tab"
@@ -568,6 +569,7 @@
    "fieldtype": "Currency",
    "label": "Corrective Operation Cost",
    "no_copy": 1,
+   "options": "Company:company:default_currency",
    "print_hide": 1,
    "read_only": 1
   },
@@ -615,6 +617,15 @@
    "fieldtype": "Check",
    "hidden": 1,
    "label": "Produce Item per Operation",
+   "read_only": 1
+  },
+  {
+   "depends_on": "complete_work_order_based_on",
+   "fieldname": "complete_work_order_based_on",
+   "fieldtype": "Select",
+   "label": "Complete Work Order Based On",
+   "no_copy": 1,
+   "options": "Manufactured Qty + Process Loss Qty\nManufactured Qty",
    "read_only": 1
   },
   {
@@ -769,7 +780,7 @@
  "image_field": "image",
  "is_submittable": 1,
  "links": [],
- "modified": "2026-10-25 15:30:00.000000",
+ "modified": "2026-12-07 07:45:23.909991",
  "modified_by": "Administrator",
  "module": "Manufacturing",
  "name": "Work Order",

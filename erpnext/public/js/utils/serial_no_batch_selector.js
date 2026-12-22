@@ -44,7 +44,10 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 		let qty = this.item.stock_qty || this.item.transfer_qty || this.item.qty;
 
 		if (this.item?.is_rejected) {
-			qty = this.item.rejected_qty;
+			qty = flt(
+				this.item.rejected_qty * flt(this.item.conversion_factor || 1),
+				precision("stock_qty", this.item)
+			);
 		}
 
 		qty = Math.abs(qty);
@@ -413,6 +416,7 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 		let warehouse = this.item.s_warehouse || this.item.t_warehouse || this.item.warehouse;
 		frappe.call({
 			method: "erpnext.stock.doctype.batch.batch.get_batch_qty",
+			type: "GET",
 			args: {
 				batch_no: batch_no,
 				warehouse: warehouse,
@@ -553,6 +557,7 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 		if (qty) {
 			frappe.call({
 				method: "erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle.get_auto_data",
+				type: "GET",
 				args: {
 					item_code: this.item.item_code,
 					warehouse: warehouse,
