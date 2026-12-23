@@ -7,6 +7,20 @@ For upstream ERPNext release notes see: https://github.com/frappe/erpnext/releas
 
 ---
 
+## [v16.64.0-axerp] — upstream: v16.64.0 | 2026-12-23 | Daniel Brody
+
+### Upgraded — upstream ERPNext v16.64.0
+
+Merged upstream ERPNext v16.64.0 into version-16 branch with AXERP branding applied.
+
+**Merge conflict resolutions:** none.
+
+**Dockerfile:**
+- `ERPNEXT_VERSION` bumped `v16.64.0` → `v16.64.0`
+- Build tag: `axerp:v16.64.0-axerp`
+
+---
+
 ## [v16.64.0-axerp] — upstream: v16.64.0 | 2026-12-22 | Daniel Brody
 
 ### Upgraded — upstream ERPNext v16.64.0
