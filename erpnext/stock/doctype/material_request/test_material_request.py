@@ -40,6 +40,13 @@ class TestMaterialRequest(AXERPTestSuite):
 		mr.save()
 		self.assertEqual(mr.items[0].qty, 1)
 
+	def test_amount_follows_qty_and_rate(self):
+		mr = make_material_request(qty=2, do_not_submit=1)
+		mr.items[0].rate = 10
+		mr.items[0].qty = 5
+		mr.save()
+		self.assertEqual(mr.items[0].amount, 50)
+
 	def test_whole_number_stock_qty_must_not_be_fractional(self):
 		from erpnext.stock.doctype.item.test_item import make_item
 		from erpnext.utilities.transaction_base import UOMMustBeIntegerError
@@ -200,6 +207,35 @@ class TestMaterialRequest(AXERPTestSuite):
 		message = frappe.get_message_log()[-1]["message"]
 		self.assertNotIn(mr.items[0].item_code, message)
 		self.assertIn(mr.items[1].item_code, message)
+
+	def test_subcontracted_purchase_order_uses_service_item_expense_account(self):
+		from erpnext.manufacturing.doctype.production_plan.test_production_plan import make_bom
+		from erpnext.stock.doctype.item.test_item import make_item
+		from erpnext.subcontracting.doctype.subcontracting_bom.test_subcontracting_bom import (
+			create_subcontracting_bom,
+		)
+
+		fg_item = make_item(properties={"is_stock_item": 1, "is_sub_contracted_item": 1}).name
+		service_item = make_item(
+			properties={
+				"is_stock_item": 0,
+				"item_defaults": [
+					{"company": "_Test Company", "expense_account": "Administrative Expenses - _TC"}
+				],
+			}
+		).name
+		make_bom(item=fg_item, raw_materials=["_Test Item"])
+		create_subcontracting_bom(finished_good=fg_item, service_item=service_item)
+
+		mr = make_material_request(
+			item_code=fg_item, uom="Nos", material_request_type="Subcontracting", do_not_submit=True
+		)
+		mr.items[0].expense_account = "Cost of Goods Sold - _TC"
+		mr.submit()
+
+		po = make_purchase_order(mr.name)
+		self.assertEqual(po.items[0].item_code, service_item)
+		self.assertEqual(po.items[0].expense_account, "Administrative Expenses - _TC")
 
 	def test_subcontracting_material_request_item_validation(self):
 		from erpnext.stock.doctype.item.test_item import make_item
@@ -1726,6 +1762,37 @@ class TestMaterialRequest(AXERPTestSuite):
 		self.assertEqual(row.amount, 1250)
 		self.assertEqual(row.material_request_item, mr.items[0].name)
 
+	def test_item_rates_refresh_only_on_price_list_change(self):
+		item_code = create_item("_Test MR Typed Rate Item").name
+		for price_list, rate in (("Standard Buying", 0.16), ("_Test Buying Price List", 9)):
+			frappe.get_doc(
+				{
+					"doctype": "Item Price",
+					"item_code": item_code,
+					"price_list": price_list,
+					"price_list_rate": rate,
+				}
+			).insert()
+
+		mr = frappe.new_doc("Material Request")
+		mr.update({"company": "_Test Company", "buying_price_list": "Standard Buying"})
+		mr.append(
+			"items",
+			{
+				"item_code": item_code,
+				"qty": 1,
+				"rate": 6,
+				"schedule_date": today(),
+				"warehouse": "_Test Warehouse - _TC",
+			},
+		)
+		mr.insert()
+		self.assertEqual(mr.items[0].rate, 6)
+
+		mr.buying_price_list = "_Test Buying Price List"
+		mr.save()
+		self.assertEqual(mr.items[0].rate, 9)
+
 	def test_make_purchase_orders_by_supplier_invalid_rows(self):
 		from erpnext.stock.doctype.material_request.material_request import make_purchase_orders_by_supplier
 
@@ -1940,6 +2007,34 @@ class TestMaterialRequest(AXERPTestSuite):
 		update_status(mr.name, "Stopped")
 		self.assertRaises(frappe.InvalidStatusError, create_pick_list, mr.name)
 
+	def test_pick_list_maps_the_qty_left_after_a_transfer_and_an_open_pick(self):
+		from erpnext.stock.doctype.pick_list.pick_list import create_stock_entry as make_se_from_pick_list
+		from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry as make_se
+
+		item_code = create_item("_Test MR Open Pick Item", is_stock_item=1).name
+		make_se(item_code=item_code, target="_Test Warehouse - _TC", qty=20, basic_rate=100)
+		mr = make_material_request(
+			item_code=item_code,
+			material_request_type="Material Transfer",
+			from_warehouse="_Test Warehouse - _TC",
+			warehouse="_Test Warehouse 1 - _TC",
+			uom="Nos",
+		)
+
+		transfer = make_stock_entry(mr.name)
+		transfer.items[0].qty = 4
+		transfer.submit()
+
+		pick_list = create_pick_list(mr.name)
+		pick_list.locations[0].qty = pick_list.locations[0].stock_qty = 5
+		pick_list.submit()
+
+		# 4 transferred directly and 5 picked but not yet transferred
+		self.assertEqual(create_pick_list(mr.name).locations[0].qty, 1)
+
+		frappe.get_doc(make_se_from_pick_list(pick_list.as_json())).submit()
+		self.assertEqual(create_pick_list(mr.name).locations[0].qty, 1)
+
 	def test_mappers_skip_ordered_rows_and_stopped_requests(self):
 		mr = make_material_request(item_code="_Test Item", qty=10)
 		po = make_purchase_order(mr.name)
@@ -2124,6 +2219,39 @@ class TestMaterialRequest(AXERPTestSuite):
 		mr.save()
 
 		self.assertIsNone(mr.customer)
+
+	@AXERPTestSuite.change_settings("Stock Settings", {"auto_indent": 1})
+	def test_variant_without_reorder_levels_is_reordered_from_its_template(self):
+		"""A variant with no re-order levels of its own uses its template's levels."""
+		from erpnext.controllers.item_variant import create_variant
+		from erpnext.stock.doctype.item.test_item import make_item
+		from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
+		from erpnext.stock.reorder_item import reorder_item
+
+		template = make_item(
+			properties={
+				"is_stock_item": 1,
+				"has_variants": 1,
+				"attributes": [{"attribute": "Test Size"}],
+				"reorder_levels": [
+					{
+						"warehouse": "_Test Warehouse - _TC",
+						"warehouse_reorder_level": 20,
+						"warehouse_reorder_qty": 50,
+						"material_request_type": "Purchase",
+					}
+				],
+			}
+		).name
+		variant = create_variant(template, {"Test Size": "Large"})
+		variant.reorder_levels = []
+		variant.insert()
+		make_stock_entry(item_code=variant.name, target="_Test Warehouse - _TC", qty=5, basic_rate=10)
+
+		requests = reorder_item() or []
+
+		requested_qty = [d.stock_qty for mr in requests for d in mr.items if d.item_code == variant.name]
+		self.assertEqual(requested_qty, [50])
 
 
 def create_item_with_default_supplier(item_code, supplier):

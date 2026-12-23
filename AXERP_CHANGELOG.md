@@ -7,6 +7,31 @@ For upstream ERPNext release notes see: https://github.com/frappe/erpnext/releas
 
 ---
 
+## [v16.64.0-axerp] — upstream: v16.64.0 | 2026-12-22 | Daniel Brody
+
+### Upgraded — upstream ERPNext v16.64.0
+
+Merged upstream ERPNext v16.64.0 into version-16 branch with AXERP branding applied.
+Merge base is upstream v16.60.0 (`886ab6ae18`), the previous sync point on this branch.
+
+**Merge conflict resolutions (42 files, all test modules and their helpers):**
+- The AXERP side of every conflicted file equalled the v16.60.0 base with the rebrand applied, so only brand changes were on this fork. Accepted the upstream v16.64.0 side, then re-ran `scripts/smart_rename.py`.
+- Files: `erpnext/accounts/doctype/` — `accounting_dimension`, `dunning_type`, `mode_of_payment`, `payment_entry`, `payment_request`, `period_closing_voucher`, `purchase_invoice`, `sales_invoice` tests; `erpnext/accounts/test_party.py`; `erpnext/buying/` — `purchase_order`, `request_for_quotation`, `supplier_quotation`, `supplier_scorecard_variable`, `subcontract_order_summary` tests; `erpnext/controllers/tests/` — `test_distributed_discount.py`, `test_subcontracting_controller.py`; `erpnext/manufacturing/doctype/` — `bom_creator`, `job_card`, `master_production_schedule`, `production_plan`, `work_order` tests; `erpnext/selling/doctype/` — `quotation`, `sales_order` tests; `erpnext/setup/doctype/` — `currency_exchange`, `customer_group`, `territory` tests; `erpnext/stock/doctype/` — `delivery_note`, `item`, `packed_item`, `pick_list`, `purchase_receipt`, `repost_item_valuation`, `serial_and_batch_bundle`, `serial_no`, `stock_ledger_entry`, `stock_reposting_settings`, `stock_reservation_entry` tests; `erpnext/stock/report/product_bundle_balance/test_product_bundle_balance.py`; `erpnext/subcontracting/doctype/` — `subcontracting_order`, `subcontracting_receipt` tests; `erpnext/tests/utils.py`.
+
+**Rebrand:**
+- `modules.txt` still reads `ERPNext Integrations`.
+- `erpnext/erpnext_integrations/` has no changes from upstream other than the test base class `ERPNextTestSuite` → `AXERPTestSuite` in `doctype/plaid_settings/test_plaid_settings.py`, matching the rest of the fork's test suite.
+- `smart_rename.py` ran on the whole tree after the merge.
+
+**Workflows:**
+- `.github/workflows/patch.yml` and `server-tests-mariadb.yml` are present on this branch, with upstream v16.64.0 changes taken. Workflows absent from the base stayed absent.
+
+**Dockerfile:**
+- `ERPNEXT_VERSION` bumped `v16.36.1` → `v16.64.0`
+- Build tag: `axerp:v16.64.0-axerp`
+
+---
+
 ## [v16.36.1-axerp] — upstream: v16.36.1 | 2026-09-28 | Daniel Brody
 
 ### Upgraded — upstream ERPNext v16.36.1

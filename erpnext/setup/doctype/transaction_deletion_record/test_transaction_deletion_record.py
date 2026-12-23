@@ -798,6 +798,8 @@ class TestTransactionDeletionRecord(AXERPTestSuite):
 			"Dunning Type",
 			"Bank Transaction Rule",
 			"Payment Gateway Account",
+			"Email Account",
+			"Communication",
 			"Email Digest",
 			"UAE VAT Settings",
 			"South Africa VAT Settings",
@@ -812,6 +814,14 @@ class TestTransactionDeletionRecord(AXERPTestSuite):
 		).insert()
 		tdr.generate_to_delete_list()
 		self.assertFalse(expected & {row.doctype_name for row in tdr.doctypes_to_delete})
+
+		email_doctypes = {"Email Account", "Communication"}
+		tdr.set(
+			"doctypes_to_be_ignored",
+			[row for row in tdr.doctypes_to_be_ignored if row.doctype_name not in email_doctypes],
+		)
+		tdr.generate_to_delete_list()
+		self.assertFalse(email_doctypes - {row.doctype_name for row in tdr.doctypes_to_delete})
 
 	def test_partial_deletion_preserves_stock_and_sales_order_reservation(self):
 		from erpnext.selling.doctype.sales_order.test_sales_order import make_sales_order
@@ -1053,6 +1063,14 @@ class TestTransactionDeletionRecord(AXERPTestSuite):
 		tdr.append("doctypes_to_delete", {"doctype_name": "DocType"})  # Protected
 
 		# Should throw validation error
+		with self.assertRaises(frappe.ValidationError):
+			tdr.insert()
+
+	def test_validation_prevents_excluded_doctypes(self):
+		tdr = frappe.new_doc("Transaction Deletion Record")
+		tdr.company = "_Test Company 7"
+		tdr.append("doctypes_to_delete", {"doctype_name": "Warehouse", "company_field": "company"})
+
 		with self.assertRaises(frappe.ValidationError):
 			tdr.insert()
 

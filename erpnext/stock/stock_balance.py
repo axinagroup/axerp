@@ -95,10 +95,11 @@ def get_reserved_qty(item_code, warehouse):
 	dont_reserve_on_return = frappe.get_cached_value(
 		"Selling Settings", "Selling Settings", "dont_reserve_sales_order_qty_on_sales_return"
 	)
+	# delivered_qty is net of returns, so a replacement delivery takes the returned share below 0
 	reserved_qty = frappe.db.sql(
 		f"""
 		select
-			sum(dnpi_qty * ((so_item_qty - so_item_delivered_qty - if(dont_reserve_qty_on_return, so_item_returned_qty, 0)) / so_item_qty))
+			sum(dnpi_qty * (greatest(so_item_qty - so_item_delivered_qty - if(dont_reserve_qty_on_return, so_item_returned_qty, 0), 0) / so_item_qty))
 		from
 			(
 				(select
@@ -255,16 +256,19 @@ def get_subcontracting_order_qty(item_code, warehouse, precision=None):
 
 
 def get_planned_qty(item_code, warehouse):
+	from erpnext.manufacturing.doctype.work_order.work_order import counted_process_loss_qty
+
 	wo = frappe.qb.DocType("Work Order")
+	pending_qty = wo.qty - wo.produced_qty - counted_process_loss_qty(wo)
 	planned_qty = (
 		frappe.qb.from_(wo)
-		.select(Sum(wo.qty - wo.produced_qty - wo.process_loss_qty))
+		.select(Sum(pending_qty))
 		.where(
 			(wo.production_item == item_code)
 			& (wo.fg_warehouse == warehouse)
 			& wo.status.notin(["Stopped", "Completed", "Closed"])
 			& (wo.docstatus == 1)
-			& (wo.qty > wo.produced_qty + wo.process_loss_qty)
+			& (pending_qty > 0)
 		)
 		.run()
 	)

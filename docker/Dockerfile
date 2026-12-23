@@ -7,13 +7,13 @@
 #
 # Build:
 #   docker build --platform linux/arm64 -f docker/Dockerfile \
-#     -t axerp:v16.36.1-axerp -t axerp:prod .
+#     -t axerp:v16.64.0-axerp -t axerp:prod .
 
-ARG ERPNEXT_VERSION=v16.36.1
+ARG ERPNEXT_VERSION=v16.64.0
 ARG HRMS_VERSION=version-16
 ARG CRM_VERSION=main
 # develop is v16-compatible. Its frontend imports @framework/ui modules that
-# the v16.36.1 base image does not ship; those are copied in below.
+# the v16.64.0 base image does not ship; those are copied in below.
 ARG INSIGHTS_VERSION=develop
 ARG WIKI_VERSION=version-3
 ARG BLOG_VERSION=develop

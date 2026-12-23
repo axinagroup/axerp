@@ -5,12 +5,21 @@ import json
 
 import frappe
 from frappe import _
-from frappe.desk.form.load import get_attachments
 from frappe.exceptions import QueryDeadlockError, QueryTimeoutError
 from frappe.model.document import Document
 from frappe.query_builder import DocType, Interval, Tuple
 from frappe.query_builder.functions import CombineDatetime, IfNull, Max, Now
-from frappe.utils import add_days, cint, get_link_to_form, get_weekday, getdate, now, nowtime, to_timedelta
+from frappe.utils import (
+	add_days,
+	cint,
+	get_datetime,
+	get_link_to_form,
+	get_weekday,
+	getdate,
+	now,
+	nowtime,
+	to_timedelta,
+)
 from frappe.utils.user import get_users_with_role
 from rq.timeouts import JobTimeoutException
 
@@ -26,7 +35,9 @@ from erpnext.stock.doctype.stock_closing_entry.stock_closing_entry import (
 from erpnext.stock.doctype.stock_ledger_entry.stock_ledger_entry import check_stock_frozen_date
 from erpnext.stock.stock_ledger import (
 	get_affected_transactions,
+	get_item_wh_reposted_till_from_reposting_data,
 	get_items_to_be_repost,
+	get_reposted_till_condition,
 	get_reposting_data,
 	repost_future_sle,
 )
@@ -52,6 +63,7 @@ class RepostItemValuation(Document):
 		amended_from: DF.Link | None
 		based_on: DF.Literal["Transaction", "Item and Warehouse"]
 		company: DF.Link | None
+		created_by_scheduler: DF.Check
 		current_index: DF.Int
 		error_log: DF.LongText | None
 		gl_reposting_index: DF.Int
@@ -64,6 +76,7 @@ class RepostItemValuation(Document):
 		repost_only_accounting_ledgers: DF.Check
 		reposting_data_file: DF.Attach | None
 		reposting_reference: DF.Data | None
+		skip_unchanged_entries: DF.Check
 		status: DF.Literal["Queued", "In Progress", "Completed", "Skipped", "Failed", "Cancelled"]
 		total_reposting_count: DF.Int
 		total_vouchers: DF.Int
@@ -363,9 +376,8 @@ class RepostItemValuation(Document):
 			self.db_set("status", self.status)
 
 	def clear_attachment(self):
-		if attachments := get_attachments(self.doctype, self.name):
-			attachment = attachments[0]
-			frappe.delete_doc("File", attachment.name, ignore_permissions=True, force=True)
+		for file_name in get_reposting_data_file_names(self.name):
+			frappe.delete_doc("File", file_name, ignore_permissions=True, force=True)
 
 		if self.reposting_data_file:
 			self.db_set("reposting_data_file", None)
@@ -451,30 +463,32 @@ class RepostItemValuation(Document):
 		if self.based_on != "Item and Warehouse":
 			return
 
-		filters = {
-			"item_code": self.item_code,
-			"warehouse": self.warehouse,
-			"name": self.name,
-			"posting_date": self.posting_date,
-			"posting_time": self.posting_time,
-			"repost_started_at": self.get_repost_started_at(),
-		}
-
-		frappe.db.sql(
-			"""
-			update `tabRepost Item Valuation`
-			set status = 'Skipped'
-			WHERE item_code = %(item_code)s
-				and warehouse = %(warehouse)s
-				and name != %(name)s
-				and TIMESTAMP(posting_date, posting_time) > TIMESTAMP(%(posting_date)s, %(posting_time)s)
-				and docstatus = 1
-				and status = 'Queued'
-				and based_on = 'Item and Warehouse'
-				and creation <= %(repost_started_at)s
-				""",
-			filters,
+		riv = frappe.qb.DocType("Repost Item Valuation")
+		query = (
+			frappe.qb.update(riv)
+			.set(riv.status, "Skipped")
+			.where(
+				(riv.item_code == self.item_code)
+				& (riv.warehouse == self.warehouse)
+				& (riv.name != self.name)
+				& (
+					CombineDatetime(riv.posting_date, riv.posting_time)
+					> get_combine_datetime(self.posting_date, self.posting_time)
+				)
+				& (riv.docstatus == 1)
+				& (riv.status == "Queued")
+				& (riv.based_on == "Item and Warehouse")
+				& (riv.creation <= self.get_repost_started_at())
+			)
 		)
+
+		if reposted_till := self.get_item_wh_reposted_till().get((self.item_code, self.warehouse)):
+			query = query.where(get_reposted_till_condition(riv, reposted_till))
+
+		query.run()
+
+	def get_item_wh_reposted_till(self):
+		return self.flags.item_wh_reposted_till or {}
 
 	def get_repost_started_at(self):
 		return self.flags.repost_started_at or now()
@@ -598,6 +612,7 @@ def get_mergeable_item_reposts(doc):
 			& (riv.creation <= doc.get_repost_started_at())
 			& (riv.allow_negative_stock == doc.allow_negative_stock)
 			& (riv.allow_zero_rate == doc.allow_zero_rate)
+			& (riv.skip_unchanged_entries == doc.skip_unchanged_entries)
 			& (riv.via_landed_cost_voucher == 0)
 			& (riv.recalculate_valuation_rate == 0)
 			& (riv.recreate_stock_ledgers == 0)
@@ -652,6 +667,7 @@ def repost(doc):
 			repost_gl_entries(doc)
 		else:
 			repost_sl_entries(doc)
+			doc.flags.item_wh_reposted_till = get_item_wh_reposted_till_from_reposting_data(doc)
 			vouchers = get_reposted_vouchers(doc)
 			repost_gl_entries(doc, vouchers)
 			update_consumed_material_cost_for_vouchers(vouchers)
@@ -719,10 +735,20 @@ def repost(doc):
 
 
 def remove_attached_file(docname):
-	if file_name := frappe.db.get_value(
-		"File", {"attached_to_name": docname, "attached_to_doctype": "Repost Item Valuation"}, "name"
-	):
+	for file_name in get_reposting_data_file_names(docname):
 		frappe.delete_doc("File", file_name, ignore_permissions=True, delete_permanently=True, force=True)
+
+
+def get_reposting_data_file_names(docname):
+	return frappe.get_all(
+		"File",
+		filters={
+			"attached_to_doctype": "Repost Item Valuation",
+			"attached_to_name": docname,
+			"attached_to_field": "reposting_data_file",
+		},
+		pluck="name",
+	)
 
 
 def repost_sl_entries(doc):
@@ -801,15 +827,12 @@ def _get_directly_dependent_vouchers(doc):
 		items.update(doc_items)
 		warehouses.update(doc_warehouses)
 
-		sles = get_items_to_be_repost(doc.voucher_type, doc.voucher_no)
-		sle_items = {sle.item_code for sle in sles}
-		sle_warehouses = {sle.warehouse for sle in sles}
-		items.update(sle_items)
-		warehouses.update(sle_warehouses)
+		repost_items = get_items_to_be_repost(doc.voucher_type, doc.voucher_no)
 	else:
-		for row in doc.get_item_reposts():
-			items.add(row.item_code)
-			warehouses.add(row.warehouse)
+		repost_items = doc.get_item_reposts()
+
+	items.update(row.item_code for row in repost_items)
+	warehouses.update(row.warehouse for row in repost_items)
 
 	affected_vouchers = get_future_stock_vouchers(
 		posting_date=doc.posting_date,
@@ -817,8 +840,20 @@ def _get_directly_dependent_vouchers(doc):
 		for_warehouses=list(warehouses),
 		for_items=list(items),
 		company=doc.company,
+		to_datetime=get_reposted_till(doc, repost_items),
 	)
 	return affected_vouchers
+
+
+def get_reposted_till(doc, repost_items):
+	if not cint(erpnext.is_perpetual_inventory_enabled(doc.company)):
+		return
+
+	reposted_till = [
+		doc.get_item_wh_reposted_till().get((row.item_code, row.warehouse)) for row in repost_items
+	]
+	if reposted_till and all(reposted_till):
+		return max(get_datetime(till) for till in reposted_till)
 
 
 def notify_error_to_stock_managers(doc, traceback):
@@ -970,7 +1005,8 @@ def _execute_reposting_entry(name):
 
 	if doc.status in ("Queued", "In Progress"):
 		repost(doc)
-		doc.deduplicate_similar_repost()
+		if doc.status == "Completed":
+			doc.deduplicate_similar_repost()
 
 
 def get_repost_item_valuation_entries(limit=None):
@@ -1048,6 +1084,7 @@ def execute_repost_item_valuation():
 
 def make_reposting_for_accounting_ledgers(transactions, company, repost_doc):
 	reposting_map = get_existing_reposting_only_gl_entries(repost_doc.name)
+	failed_vouchers = []
 
 	for voucher_type, voucher_no in transactions:
 		if reposting_map.get((voucher_type, voucher_no)):
@@ -1062,8 +1099,11 @@ def make_reposting_for_accounting_ledgers(transactions, company, repost_doc):
 			new_repost_doc.reposting_reference = repost_doc.name
 			new_repost_doc.flags.ignore_permissions = True
 			new_repost_doc.submit()
-		except Exception:
-			pass
+		except Exception as e:
+			failed_vouchers.append(f"{voucher_type} {voucher_no}: {e}")
+
+	if failed_vouchers:
+		repost_doc.log_error("Unable to queue accounting ledger reposts", "\n".join(failed_vouchers))
 
 
 def get_existing_reposting_only_gl_entries(reposting_reference):

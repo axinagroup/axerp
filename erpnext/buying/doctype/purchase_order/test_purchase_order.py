@@ -32,6 +32,38 @@ from erpnext.tests.utils import AXERPTestSuite
 
 
 class TestPurchaseOrder(AXERPTestSuite):
+	def test_service_qty_and_finished_good_qty_stay_in_step(self):
+		from erpnext.manufacturing.doctype.production_plan.test_production_plan import make_bom
+		from erpnext.subcontracting.doctype.subcontracting_bom.test_subcontracting_bom import (
+			create_subcontracting_bom,
+		)
+
+		fg_item = make_item(properties={"is_stock_item": 1, "is_sub_contracted_item": 1}).name
+		bom = make_bom(item=fg_item, raw_materials=[make_item(properties={"is_stock_item": 1}).name])
+		service_item = make_item(properties={"is_stock_item": 0}).name
+		create_subcontracting_bom(
+			finished_good=fg_item, finished_good_bom=bom.name, service_item=service_item, service_item_qty=2
+		)
+		po = create_purchase_order(
+			item_code=service_item,
+			is_subcontracted=1,
+			supplier_warehouse="_Test Warehouse 1 - _TC",
+			do_not_save=True,
+		)
+		po.items[0].update({"fg_item": fg_item, "fg_item_qty": 10, "qty": None})
+		po.insert()
+		self.assertEqual(po.items[0].qty, 20)
+
+		for row, expected in (
+			({"fg_item_qty": 12}, (12, 24)),
+			({"qty": 30}, (15, 30)),
+			({"fg_item_qty": 7, "qty": 10}, (7, 10)),
+		):
+			with self.subTest(row=row):
+				po.items[0].update(row)
+				po.save()
+				self.assertEqual((po.items[0].fg_item_qty, po.items[0].qty), expected)
+
 	@AXERPTestSuite.change_settings("Buying Settings", {"allow_multiple_items": 1})
 	def test_purchase_order_qty(self):
 		po = create_purchase_order(qty=1, do_not_save=True)
@@ -221,7 +253,7 @@ class TestPurchaseOrder(AXERPTestSuite):
 			po.schedule_date = add_days(nowdate(), 1)
 			return po
 
-		self.assert_orders_for_parts_add_up(sq.items[0], make_order)
+		self.assert_orders_for_parts_add_up(sq.items[0], make_order, over_order_fails=False)
 
 	@AXERPTestSuite.change_settings(
 		"Stock Settings",
@@ -256,8 +288,8 @@ class TestPurchaseOrder(AXERPTestSuite):
 
 		self.assertEqual(frappe.db.get_value("Sales Order Item", so.items[0].name, "ordered_qty"), 0)
 
-	def assert_orders_for_parts_add_up(self, source_row, make_order):
-		"""Orders of 1 + 1 + 1 Box for a 3 Box source row add up to its stock qty; over-ordering fails."""
+	def assert_orders_for_parts_add_up(self, source_row, make_order, over_order_fails=True):
+		"""Orders of 1 + 1 + 1 Box for a 3 Box source row add up to its stock qty; over-ordering fails unless allowed."""
 		from erpnext.controllers.status_updater import OverAllowanceError
 
 		frappe.db.set_single_value("Buying Settings", "over_order_allowance", 0)
@@ -271,9 +303,10 @@ class TestPurchaseOrder(AXERPTestSuite):
 
 		order(1).submit()
 		order(1).submit()
-		frappe.db.savepoint("over_order")
-		self.assertRaises(OverAllowanceError, order(2).submit)
-		frappe.db.rollback(save_point="over_order")
+		if over_order_fails:
+			frappe.db.savepoint("over_order")
+			self.assertRaises(OverAllowanceError, order(2).submit)
+			frappe.db.rollback(save_point="over_order")
 		order(1).submit()
 
 		self.assertEqual(
@@ -850,6 +883,25 @@ class TestPurchaseOrder(AXERPTestSuite):
 		po.submit()
 
 		self.assertEqual(get_last_purchase_details(item).discount_amount, 39)
+
+	def test_last_purchase_rate_from_a_newer_purchase_invoice(self):
+		from erpnext.accounts.doctype.purchase_invoice.test_purchase_invoice import make_purchase_invoice
+
+		item = make_item("_Test Last Purchase Rate From Invoice", {"is_stock_item": 1}).name
+		create_purchase_order(
+			item_code=item,
+			rate=100,
+			transaction_date=add_days(nowdate(), -10),
+			schedule_date=add_days(nowdate(), 1),
+		)
+		for days, rate in ((-1, 150), (-5, 120)):
+			invoice = make_purchase_invoice(
+				item_code=item, rate=rate, posting_date=add_days(nowdate(), days), do_not_save=True
+			)
+			invoice.set_posting_time = 1
+			invoice.submit()
+
+		self.assertEqual(frappe.db.get_value("Item", item, "last_purchase_rate"), 150)
 
 	def test_update_rate_as_per_last_purchase_carries_discount_amount(self):
 		item = make_item("_Test Last Purchase Discount Amount", {"is_stock_item": 1}).name
@@ -1514,11 +1566,22 @@ class TestPurchaseOrder(AXERPTestSuite):
 			{"item_code": "_Test Item", "qty": 1, "rate": 100, "schedule_date": add_days(nowdate(), 5)},
 		)
 		po.save()
-		self.assertEqual(po.schedule_date, add_days(nowdate(), 1))
+		self.assertEqual(po.schedule_date, getdate(add_days(nowdate(), 1)))
 
 		po.items[0].schedule_date = add_days(nowdate(), 2)
 		po.save()
-		self.assertEqual(po.schedule_date, add_days(nowdate(), 2))
+		self.assertEqual(po.schedule_date, getdate(add_days(nowdate(), 2)))
+
+		# Test mixed string, date object, and blank string across rows
+		po.items[0].schedule_date = getdate(add_days(nowdate(), 4))
+		po.items[1].schedule_date = add_days(nowdate(), 3)
+		po.append(
+			"items",
+			{"item_code": "_Test Item", "qty": 1, "rate": 100, "schedule_date": ""},
+		)
+		po.save()
+		self.assertEqual(po.schedule_date, getdate(add_days(nowdate(), 3)))
+		self.assertEqual(getdate(po.items[2].schedule_date), getdate(add_days(nowdate(), 3)))
 
 	def test_po_optional_blanket_order(self):
 		"""
@@ -2305,6 +2368,52 @@ class TestPurchaseOrder(AXERPTestSuite):
 			frappe.db.get_value("Material Request Item", material_request.items[0].name, "ordered_qty"), 5
 		)
 
+	def test_material_request_ordered_qty_adds_up_each_subcontracted_purchase_order_row(self):
+		from erpnext.controllers.tests.test_subcontracting_controller import (
+			make_bom_for_subcontracted_items,
+			make_raw_materials,
+			make_service_items,
+			make_subcontracted_items,
+		)
+		from erpnext.stock.doctype.material_request.test_material_request import make_material_request
+
+		make_subcontracted_items()
+		make_raw_materials()
+		make_service_items()
+		make_bom_for_subcontracted_items()
+		material_request = make_material_request(
+			item_code="Subcontracted Item SA1", qty=20, material_request_type="Subcontracting"
+		)
+		regular_po = create_purchase_order(item_code="Subcontracted Item SA1", qty=5, do_not_save=True)
+		subcontracted_po = create_purchase_order(
+			rm_items=[
+				{
+					"warehouse": "_Test Warehouse - _TC",
+					"item_code": "Subcontracted Service Item 1",
+					"qty": 20,
+					"rate": 100,
+					"fg_item": "Subcontracted Item SA1",
+					"fg_item_qty": 10,
+				}
+			],
+			is_subcontracted=1,
+			supplier_warehouse="_Test Warehouse 1 - _TC",
+			do_not_save=True,
+		)
+		for po in (regular_po, subcontracted_po):
+			po.items[0].material_request = material_request.name
+			po.items[0].material_request_item = material_request.items[0].name
+			po.insert()
+			po.submit()
+
+		def ordered_qty():
+			return frappe.db.get_value("Material Request Item", material_request.items[0].name, "ordered_qty")
+
+		self.assertEqual(ordered_qty(), 15)
+
+		subcontracted_po.cancel()
+		self.assertEqual(ordered_qty(), 5)
+
 	def test_internal_sales_order_links_back_to_purchase_order(self):
 		po = make_internal_purchase_order()
 
@@ -2707,6 +2816,82 @@ class TestPurchaseOrder(AXERPTestSuite):
 
 			orders[1].cancel()
 			self.assertFalse(source.get_db_value("inter_company_order_reference"))
+
+	def test_supplier_from_first_item_default_found(self):
+		item_group = frappe.get_doc(
+			{
+				"doctype": "Item Group",
+				"item_group_name": "_Test Default Supplier Group",
+				"parent_item_group": "All Item Groups",
+				"item_group_defaults": [{"company": "_Test Company", "default_supplier": "_Test Supplier 1"}],
+			}
+		).insert()
+		item_with_default = make_item(
+			"_Test Item With Default Supplier",
+			{"item_defaults": [{"company": "_Test Company", "default_supplier": "_Test Supplier"}]},
+		)
+		item_from_group = make_item(
+			"_Test Item With Group Default Supplier",
+			{"item_group": item_group.name, "item_defaults": [{"company": "_Test Company"}]},
+		)
+
+		po = frappe.new_doc("Purchase Order")
+		po.company = "_Test Company"
+		po.append("items", {"item_code": item_with_default.name})
+		po.append("items", {"item_code": item_from_group.name})
+		po.set_supplier_from_item_default()
+
+		self.assertEqual(po.supplier, "_Test Supplier")
+
+	def test_deleting_rows_with_update_items_refreshes_their_other_bins(self):
+		"""Deleting a row refreshes the requested qty of its Material Request's warehouse and the
+		reserved qty of a bundle row's components."""
+		from erpnext.selling.doctype.product_bundle.test_product_bundle import make_product_bundle
+		from erpnext.selling.doctype.sales_order.test_sales_order import make_sales_order
+		from erpnext.stock.doctype.material_request.test_material_request import make_material_request
+
+		def bin_qty(item_code, warehouse, field):
+			return frappe.db.get_value("Bin", {"item_code": item_code, "warehouse": warehouse}, field)
+
+		def keep_only_second_row(doc):
+			row = doc.items[1]
+			trans_item = [
+				{
+					"docname": row.name,
+					"item_code": row.item_code,
+					"qty": row.qty,
+					"rate": row.rate,
+					"conversion_factor": row.conversion_factor,
+				}
+			]
+			update_child_qty_rate(doc.doctype, json.dumps(trans_item), doc.name)
+
+		item_code, other_item = (make_item(properties={"is_stock_item": 1}).name for _ in range(2))
+		mr = make_material_request(item_code=item_code, qty=10, warehouse="_Test Warehouse 1 - _TC")
+		po = make_purchase_order(mr.name)
+		po.supplier = "_Test Supplier"
+		po.items[0].warehouse = "_Test Warehouse - _TC"
+		po.append(
+			"items",
+			dict(
+				po.items[0].as_dict(),
+				name=None,
+				item_code=other_item,
+				material_request=None,
+				material_request_item=None,
+			),
+		)
+		po.submit()
+		keep_only_second_row(po)
+		self.assertEqual(bin_qty(item_code, "_Test Warehouse 1 - _TC", "indented_qty"), 10)
+
+		bundle = make_item(properties={"is_stock_item": 0}).name
+		make_product_bundle(bundle, [item_code], 2)
+		so = make_sales_order(item_code=bundle, qty=5, do_not_submit=True)
+		so.append("items", dict(so.items[0].as_dict(), name=None, item_code=other_item))
+		so.submit()
+		keep_only_second_row(so)
+		self.assertEqual(bin_qty(item_code, "_Test Warehouse - _TC", "reserved_qty"), 0)
 
 
 def create_po_for_sc_testing():
