@@ -1,10 +1,14 @@
 # Copyright (c) 2026, Frappe Technologies Pvt. Ltd. and Contributors
 # See license.txt
 
+from unittest.mock import patch
+
 import frappe
+import regex
 from frappe import qb
 from frappe.exceptions import ValidationError
 
+from erpnext.accounts.doctype.bank_transaction_rule.bank_transaction_rule import run_rule_evaluation
 from erpnext.accounts.test.accounts_mixin import AccountsTestMixin
 from erpnext.tests.utils import AXERPTestSuite
 
@@ -127,6 +131,24 @@ class TestBankTransactionRule(AXERPTestSuite, AccountsTestMixin):
 		self.assertTrue(doc.evaluate_rule(self._make_transaction(deposit=1, description="INV-12345 payment")))
 		self.assertFalse(doc.evaluate_rule(self._make_transaction(deposit=1, description="invoice abc")))
 
+		doc = self._rule("rx_class", [{"check": "Regex", "value": r"ref \D+"}])
+		self.assertTrue(doc.evaluate_rule(self._make_transaction(deposit=1, description="REF ACME")))
+		self.assertFalse(doc.evaluate_rule(self._make_transaction(deposit=1, description="REF 12345")))
+
+	def test_evaluate_rule_description_regex_timeout_is_no_match(self):
+		real_search = regex.search
+
+		def time_out_on_bang(pattern, text, **kwargs):
+			if text.endswith("!"):
+				raise TimeoutError
+			return real_search(pattern, text, **kwargs)
+
+		doc = self._rule("rx_slow", [{"check": "Regex", "value": r"(a|aa)+$"}])
+		with patch.object(regex, "search", side_effect=time_out_on_bang) as search:
+			self.assertFalse(doc.evaluate_rule(self._make_transaction(deposit=1, description="aaaa!")))
+			self.assertTrue(doc.evaluate_rule(self._make_transaction(deposit=1, description="aaaa")))
+			self.assertEqual(search.call_count, 2)
+
 	def test_evaluate_rule_composite_fails_on_description(self):
 		doc = self._rule(
 			"cmp",
@@ -231,3 +253,60 @@ class TestBankTransactionRule(AXERPTestSuite, AccountsTestMixin):
 		doc = self._rule("bad_rx", [{"check": "Regex", "value": "["}])
 		with self.assertRaises(ValidationError):
 			doc.insert()
+
+	def _multiple_accounts_rule(self, prefix: str, accounts, **fields):
+		return self._rule(
+			prefix,
+			[{"check": "Contains", "value": "x"}],
+			classify_as="Bank Entry",
+			bank_entry_type="Multiple Accounts",
+			accounts=accounts,
+			**fields,
+		)
+
+	def test_validate_bank_entry_multiple_valid_amount_formulas(self):
+		doc = self._multiple_accounts_rule(
+			"be_formula",
+			accounts=[
+				{"account": self.bank, "debit": "200", "credit": ""},
+				{"account": self.cash, "debit": "", "credit": "transaction_amount * 0.25"},
+				{"account": self.cash, "debit": "", "credit": ""},
+			],
+		)
+		doc.insert()
+		self.assertTrue(doc.name)
+
+	def test_validate_bank_entry_multiple_invalid_amount_formulas(self):
+		malicious_formulas = [
+			"__import__('os')",
+			"eval('1+1')",
+			"open('/etc/passwd')",
+			"transaction_amount ** 2",
+			"transaction_amount // 2",
+		]
+		for formula in malicious_formulas:
+			with self.subTest(formula=formula):
+				doc = self._multiple_accounts_rule(
+					"be_bad_formula",
+					accounts=[
+						{"account": self.bank, "debit": formula, "credit": ""},
+						{"account": self.cash, "debit": "", "credit": ""},
+					],
+				)
+				with self.assertRaises(ValidationError):
+					doc.insert()
+
+	# --- run_rule_evaluation ---
+
+	def test_run_rule_evaluation_is_deduplicated(self):
+		with patch("frappe.enqueue") as enqueue_mock:
+			run_rule_evaluation()
+			run_rule_evaluation(force_evaluate=True)
+
+		job_ids = []
+		for call in enqueue_mock.call_args_list:
+			self.assertTrue(call.kwargs["deduplicate"])
+			job_ids.append(call.kwargs["job_id"])
+
+		# A forced run must not be dropped because a normal run is queued.
+		self.assertEqual(len(set(job_ids)), 2)

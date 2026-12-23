@@ -1,53 +1,172 @@
 #!/bin/bash
 # Copyright (c) 2026 Axina Group Inc. Created by Daniel Brody. All rights reserved.
+#
+# Sync AXERP version-16 with an upstream ERPNext release tag.
+#
+#   scripts/sync_upstream.sh <upstream-tag> [--auto-resolve-brand-only] [--push]
+#   scripts/sync_upstream.sh <upstream-tag> --finish     # after resolving conflicts by hand
+#
+# What it does:
+#   1. Fetches the upstream tag from frappe/erpnext (adds the 'upstream' remote if missing).
+#   2. Creates sync/upstream-<tag> from origin/version-16 and merges the tag.
+#   3. Conflicts: with --auto-resolve-brand-only, files whose AXERP side is
+#      only branding are taken from upstream; anything else stops the script.
+#   4. Bumps ARG ERPNEXT_VERSION, re-applies the rebrand, formats the
+#      rebranded Python files (ruff 0.2.0, the version pinned in pre-commit),
+#      verifies the integrations module, and prepends the changelog entry.
+#   5. Commits once on the sync branch and tags <tag>-axerp locally.
+#   6. With --push, pushes the sync branch and tag (never force).
+#
+# It never touches version-16 or main, never force-pushes, and never merges.
 
-if [ -z "$1" ]; then
-  echo "❌ Error: Please provide the upstream tag (e.g., v16.7.0)"
-  exit 1
+set -euo pipefail
+
+usage() {
+  echo "usage: $0 <upstream-tag> [--auto-resolve-brand-only] [--push] [--finish]" >&2
+  exit 2
+}
+
+[ $# -ge 1 ] || usage
+UPSTREAM_TAG="$1"; shift
+AUTO_RESOLVE=0; PUSH=0; FINISH=0
+for arg in "$@"; do
+  case "$arg" in
+    --auto-resolve-brand-only) AUTO_RESOLVE=1 ;;
+    --push) PUSH=1 ;;
+    --finish) FINISH=1 ;;
+    *) usage ;;
+  esac
+done
+
+if ! [[ "$UPSTREAM_TAG" =~ ^v16\.[0-9]+\.[0-9]+$ ]]; then
+  echo "❌ upstream tag must look like v16.X.Y, got: $UPSTREAM_TAG" >&2
+  exit 2
 fi
 
-UPSTREAM_TAG=$1
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+HELPERS="$ROOT/scripts/sync_upstream_helpers.py"
 AXERP_TAG="${UPSTREAM_TAG}-axerp"
-SCRIPT_DIR="$(dirname "$0")"
+BRANCH="sync/upstream-${UPSTREAM_TAG}"
+CONFLICTS_FILE="$(git rev-parse --git-dir)/sync-upstream-conflicts.txt"
+TODAY="$(date +%F)"
 
-echo "🔄 Syncing AXERP with $UPSTREAM_TAG..."
+command -v python3 >/dev/null || { echo "❌ python3 is required" >&2; exit 1; }
 
-# 1. Fetch
-git fetch upstream --tags
+finish() {
+  local old_tag
+  old_tag="$(sed -n 's/^ARG ERPNEXT_VERSION=\(v16\.[0-9.]*\)$/\1/p' docker/Dockerfile)"
 
-# 2. Merge upstream tag
-# We use --no-ff and a message to create a distinct merge commit we can later amend
-git merge "$UPSTREAM_TAG" --no-ff -m "chore: merge upstream $UPSTREAM_TAG and apply AXERP branding"
+  echo "🔧 Bumping Dockerfile ERPNEXT_VERSION..."
+  python3 "$HELPERS" bump-dockerfile "$UPSTREAM_TAG"
 
-if [ $? -ne 0 ]; then
-  echo "⚠️  Conflicts detected. Fix them, then run scripts/smart_rename.py manually."
+  echo "✨ Re-applying AXERP rebrand..."
+  git add -A
+  python3 scripts/smart_rename.py
+
+  # The rebrand can push rebranded lines past ruff's line length (e.g. the
+  # AXERPTestSuite decorators). Format only the files the rebrand changed.
+  if command -v uvx >/dev/null; then
+    echo "🎨 Formatting rebranded Python files (ruff 0.2.0)..."
+    mapfile -t rebranded < <(git diff --name-only -- '*.py')
+    if [ "${#rebranded[@]}" -gt 0 ]; then
+      uvx ruff@0.2.0 format "${rebranded[@]}"
+    fi
+  else
+    echo "⚠️  uvx not found; skipping ruff format. Run 'uvx ruff@0.2.0 format' on rebranded .py files before merging."
+  fi
+
+  echo "🛡️  Verifying integrations module naming..."
+  python3 "$HELPERS" verify
+
+  echo "📝 Writing changelog entry..."
+  python3 "$HELPERS" changelog "$UPSTREAM_TAG" "$TODAY" "$CONFLICTS_FILE" "$old_tag"
+
+  git add -A
+  git commit -q -m "chore: merge upstream ${UPSTREAM_TAG} and apply AXERP branding"
+  git tag -f "$AXERP_TAG" >/dev/null
+  rm -f "$CONFLICTS_FILE"
+  echo "✅ Committed $(git rev-parse --short HEAD) on $(git branch --show-current), tagged $AXERP_TAG (local)"
+
+  if [ "$PUSH" -eq 1 ]; then
+    echo "🚀 Pushing $BRANCH and $AXERP_TAG (no force)..."
+    git push -u origin "$BRANCH"
+    git push origin "refs/tags/$AXERP_TAG"
+  else
+    echo "Not pushed. Re-run with --push, or push yourself:"
+    echo "  git push -u origin $BRANCH"
+    echo "  git push origin refs/tags/$AXERP_TAG"
+  fi
+}
+
+if [ "$FINISH" -eq 1 ]; then
+  git rev-parse -q --verify MERGE_HEAD >/dev/null || { echo "❌ No merge in progress on $(git branch --show-current)." >&2; exit 1; }
+  if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+    echo "❌ Unresolved conflicts remain:" >&2
+    git diff --name-only --diff-filter=U >&2
+    exit 1
+  fi
+  if [ ! -f "$CONFLICTS_FILE" ]; then : > "$CONFLICTS_FILE"; fi
+  finish
+  exit 0
+fi
+
+# ---- Clean start ---------------------------------------------------------
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+  echo "❌ Working tree has uncommitted changes. Commit or stash them first." >&2
+  exit 1
+fi
+if git rev-parse -q --verify "refs/heads/$BRANCH" >/dev/null; then
+  echo "❌ Branch $BRANCH already exists. Delete it or choose another tag." >&2
   exit 1
 fi
 
-# 3. Apply Rebrand (copyright injection removed — it was corrupting \n in .py string literals)
-echo "✨ Applying AXERP Hard Rebrand and Assets..."
-python3 "$SCRIPT_DIR/smart_rename.py"
+# ---- Fetch ---------------------------------------------------------------
+if ! git remote get-url upstream >/dev/null 2>&1; then
+  echo "➕ Adding upstream remote (frappe/erpnext)..."
+  git remote add upstream https://github.com/frappe/erpnext.git
+fi
+echo "⬇️  Fetching origin/version-16 and upstream $UPSTREAM_TAG..."
+git fetch origin version-16
+git fetch upstream "refs/tags/${UPSTREAM_TAG}:refs/tags/${UPSTREAM_TAG}"
 
-# 4. Amend the Merge Commit
-# This combines the rebranding changes into the merge commit itself
-echo "💾 Amending commit with proprietary layer..."
-git add .
-git commit --amend --no-edit
+# ---- Branch + merge ------------------------------------------------------
+echo "🌿 Creating $BRANCH from origin/version-16..."
+git switch -c "$BRANCH" origin/version-16
 
-# 5. Tag or Re-tag the release
-echo "🏷️  Tagging release as $AXERP_TAG..."
-git tag -f "$AXERP_TAG"
-
-# 6. Push to origin (Force required because we amended the history)
-echo "🚀 Force-pushing branch and tags to AXERP origin..."
-git push origin version-16 --force
-git push origin "$AXERP_TAG" --force
-
-# 7. Refresh Bench (If on server)
-if command -v bench &> /dev/null; then
-    echo "🏗️  Refreshing local bench environment..."
-    bench clear-cache
-    bench migrate
+echo "🔄 Merging $UPSTREAM_TAG..."
+if git merge --no-ff --no-commit "$UPSTREAM_TAG"; then
+  : > "$CONFLICTS_FILE"
+  finish
+  exit 0
 fi
 
-echo "✅ AXERP is now fully branded and synced to $AXERP_TAG"
+# ---- Conflicts -----------------------------------------------------------
+git diff --name-only --diff-filter=U > "$CONFLICTS_FILE"
+echo "⚠️  $(wc -l < "$CONFLICTS_FILE") conflicted file(s)."
+
+if [ "$AUTO_RESOLVE" -eq 0 ]; then
+  echo "Resolve them by hand, then run: $0 $UPSTREAM_TAG --finish" >&2
+  exit 1
+fi
+
+BASE_REV="$(git merge-base HEAD "$UPSTREAM_TAG")"
+mapfile -t CONFLICTED < "$CONFLICTS_FILE"
+set +e
+NON_BRAND="$(python3 "$HELPERS" brand-only "$BASE_REV" "${CONFLICTED[@]}")"
+brand_rc=$?
+set -e
+if [ "$brand_rc" -ne 0 ]; then
+  echo "❌ These files have fork changes beyond branding. Resolve them by hand:" >&2
+  printf '   %s\n' $NON_BRAND >&2
+  echo "Then run: $0 $UPSTREAM_TAG --finish" >&2
+  exit 1
+fi
+
+echo "✅ All conflicts are brand-only on the AXERP side. Taking upstream and re-applying the rebrand."
+for path in "${CONFLICTED[@]}"; do
+  git checkout --theirs -- "$path"
+  git add -- "$path"
+done
+
+finish

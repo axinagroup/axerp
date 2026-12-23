@@ -71,7 +71,7 @@ frappe.ui.form.on("Journal Entry", {
 
 	refresh: function (frm) {
 		if (frm.doc.reversal_of && (frm.is_new() || frm.doc.docstatus == 0)) {
-			frm.set_read_only();
+			erpnext.journal_entry.lock_reversal_entry(frm);
 		}
 
 		erpnext.toggle_naming_series();
@@ -95,7 +95,7 @@ frappe.ui.form.on("Journal Entry", {
 			);
 		}
 
-		if (frm.doc.docstatus == 1) {
+		if (frm.doc.docstatus == 1 && !frm.doc.reversal_of) {
 			frm.add_custom_button(
 				__("Reverse Journal Entry"),
 				function () {
@@ -179,6 +179,7 @@ frappe.ui.form.on("Journal Entry", {
 					company: args.company,
 				},
 				method: "erpnext.accounts.doctype.journal_entry.journal_entry.make_inter_company_journal_entry",
+				type: "GET",
 				callback: function (r) {
 					if (r.message) {
 						var doc = frappe.model.sync(r.message)[0];
@@ -196,6 +197,7 @@ frappe.ui.form.on("Journal Entry", {
 
 	posting_date: function (frm) {
 		if (!frm.doc.multi_currency || !frm.doc.posting_date) return;
+		if (frm.doc.voucher_type === "Exchange Gain Or Loss") return;
 
 		$.each(frm.doc.accounts || [], function (i, row) {
 			erpnext.journal_entry.set_exchange_rate(frm, row.doctype, row.name);
@@ -420,6 +422,7 @@ erpnext.accounts.JournalEntry = class JournalEntry extends frappe.ui.form.Contro
 
 		return frappe.call({
 			method: "erpnext.accounts.doctype.journal_entry.journal_entry.get_outstanding",
+			type: "GET",
 			args: { args: args },
 			callback: function (r) {
 				if (r.message) {
@@ -440,6 +443,7 @@ erpnext.accounts.JournalEntry = class JournalEntry extends frappe.ui.form.Contro
 					row.account = d.account;
 					row.party = d.party;
 					row.party_type = d.party_type;
+					row.account_currency = d.account_currency;
 					row.exchange_rate = d.exchange_rate;
 				}
 			});
@@ -472,8 +476,8 @@ cur_frm.cscript.update_totals = function (doc) {
 		tc += flt(accounts[i].credit, precision("credit", accounts[i]));
 	}
 	doc = locals[doc.doctype][doc.name];
-	doc.total_debit = td;
-	doc.total_credit = tc;
+	doc.total_debit = flt(td, precision("total_debit"));
+	doc.total_credit = flt(tc, precision("total_credit"));
 	doc.difference = flt(td - tc, precision("difference"));
 	refresh_many(["total_debit", "total_credit", "difference"]);
 };
@@ -564,6 +568,14 @@ $.extend(erpnext.journal_entry, {
 		});
 	},
 
+	lock_reversal_entry: function (frm) {
+		frm.fields
+			.filter((field) => field.has_input)
+			.filter((field) => !["posting_date", "custom_remark", "remark"].includes(field.df.fieldname))
+			.forEach((field) => frm.set_df_property(field.df.fieldname, "read_only", 1));
+		frm.set_df_property("accounts", "read_only", 1);
+	},
+
 	set_debit_credit_in_company_currency: function (frm, cdt, cdn) {
 		var row = locals[cdt][cdn];
 
@@ -594,6 +606,7 @@ $.extend(erpnext.journal_entry, {
 		} else if (!row.exchange_rate || row.exchange_rate == 1 || row.account_type == "Bank") {
 			frappe.call({
 				method: "erpnext.accounts.doctype.journal_entry.journal_entry.get_exchange_rate",
+				type: "GET",
 				args: {
 					posting_date: frm.doc.posting_date,
 					account: row.account,
@@ -615,7 +628,7 @@ $.extend(erpnext.journal_entry, {
 		} else {
 			erpnext.journal_entry.set_debit_credit_in_company_currency(frm, cdt, cdn);
 		}
-		refresh_field("exchange_rate", cdn, "accounts");
+		frm.get_field("accounts").grid.refresh_row(cdn);
 	},
 
 	quick_entry: function (frm) {
@@ -666,9 +679,8 @@ $.extend(erpnext.journal_entry, {
 			],
 		});
 
-		dialog.set_primary_action(__("Save"), function () {
+		dialog.set_primary_action(__("Save"), function (values) {
 			var btn = this;
-			var values = dialog.get_values();
 
 			frm.set_value("posting_date", values.posting_date);
 			frm.set_value("naming_series", values.naming_series);
@@ -744,18 +756,26 @@ $.extend(erpnext.journal_entry, {
 			if (!frm.doc.company) frappe.throw(__("Please select Company first"));
 			if (!frm.doc.posting_date) frappe.throw(__("Please select Posting Date first"));
 
+			const { account_currency, exchange_rate } = d;
 			return frappe.call({
 				method: "erpnext.accounts.doctype.journal_entry.journal_entry.get_account_details_and_party_type",
+				type: "GET",
 				args: {
 					account: d.account,
 					date: frm.doc.posting_date,
 					company: frm.doc.company,
 					debit: flt(d.debit_in_account_currency),
 					credit: flt(d.credit_in_account_currency),
-					exchange_rate: d.exchange_rate,
 				},
 				callback: function (r) {
 					if (r.message) {
+						// keep a set rate only while the currency stays the same
+						if (
+							r.message.account_currency == account_currency &&
+							![0, 1].includes(flt(exchange_rate))
+						) {
+							r.message.exchange_rate = exchange_rate;
+						}
 						$.extend(d, r.message);
 						erpnext.journal_entry.set_amount_on_last_row(frm, dt, dn);
 						erpnext.journal_entry.set_debit_credit_in_company_currency(frm, dt, dn);

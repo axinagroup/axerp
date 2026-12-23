@@ -6,6 +6,11 @@ frappe.provide("erpnext.utils");
 const SALES_DOCTYPES = ["Quotation", "Sales Order", "Delivery Note", "Sales Invoice"];
 const PURCHASE_DOCTYPES = ["Supplier Quotation", "Purchase Order", "Purchase Receipt", "Purchase Invoice"];
 
+erpnext.utils.get_party_account_currency = function (party, company) {
+	// the server allows only accounts in the billing currency, or in the company currency without one
+	return party.default_currency || erpnext.get_currency(company);
+};
+
 erpnext.utils.get_party_details = function (frm, method, args, callback) {
 	if (!method) {
 		method = "erpnext.accounts.party.get_party_details";
@@ -24,14 +29,14 @@ erpnext.utils.get_party_details = function (frm, method, args, callback) {
 			args = {
 				party: frm.doc.customer || frm.doc.party_name,
 				party_type: party_type,
-				price_list: frm.doc.selling_price_list,
+				price_list: frappe.defaults.get_default("selling_price_list"),
 			};
 		} else if (frm.doc.supplier) {
 			args = {
 				party: frm.doc.supplier,
 				party_type: "Supplier",
 				bill_date: frm.doc.bill_date,
-				price_list: frm.doc.buying_price_list,
+				price_list: frappe.defaults.get_default("buying_price_list"),
 			};
 		}
 
@@ -77,27 +82,28 @@ erpnext.utils.get_party_details = function (frm, method, args, callback) {
 		}
 	}
 
-	if (frappe.meta.get_docfield(frm.doc.doctype, "taxes")) {
-		if (
-			!erpnext.utils.validate_mandatory(
-				frm,
-				"Posting / Transaction Date",
-				args.posting_date,
-				args.party_type == "Customer" ? "customer" : "supplier"
-			)
-		)
-			return;
+	const field = party_field(frm, args.party_type);
+	const label = party_label(frm, args.party_type);
+
+	if (frappe.meta.get_docfield(frm.doc.doctype, "taxes") && !args.posting_date) {
+		undo_and_throw(
+			frm,
+			field,
+			__("Cannot load {0} details", [label]),
+			__("{0} is required to apply taxes. Set {0}, then select {1} again.", [date_label(frm), label])
+		);
 	}
 
-	if (
-		!erpnext.utils.validate_mandatory(
+	if (!frm.doc.company) {
+		undo_and_throw(
 			frm,
-			"Company",
-			frm.doc.company,
-			args.party_type == "Customer" ? "customer" : "supplier"
-		)
-	) {
-		return;
+			field,
+			__("Cannot load {0} details", [label]),
+			__(
+				"Company is required to load address, taxes, and payment terms. Set Company, then select {0} again.",
+				[label]
+			)
+		);
 	}
 
 	args.currency = frm.doc.currency;
@@ -105,6 +111,7 @@ erpnext.utils.get_party_details = function (frm, method, args, callback) {
 	args.doctype = frm.doc.doctype;
 	frappe.call({
 		method: method,
+		type: "QUERY",
 		args: args,
 		callback: function (r) {
 			if (r.message) {
@@ -154,6 +161,7 @@ erpnext.utils.get_address_display = function (frm, address_field, display_field,
 	if (frm.doc[address_field]) {
 		frappe.call({
 			method: "frappe.contacts.doctype.address.address.get_address_display",
+			type: "GET",
 			args: { address_dict: frm.doc[address_field] },
 			callback: function (r) {
 				if (r.message) {
@@ -174,38 +182,47 @@ erpnext.utils.set_taxes_from_address = function (
 ) {
 	if (frm.updating_party_details) return;
 
-	if (frappe.meta.get_docfield(frm.doc.doctype, "taxes")) {
-		if (
-			!erpnext.utils.validate_mandatory(
-				frm,
-				"Lead / Customer / Supplier",
-				frm.doc.customer || frm.doc.supplier || frm.doc.lead || frm.doc.party_name,
-				triggered_from_field
-			)
-		) {
-			return;
-		}
-
-		if (
-			!erpnext.utils.validate_mandatory(
-				frm,
-				"Posting / Transaction Date",
-				frm.doc.posting_date || frm.doc.transaction_date,
-				triggered_from_field
-			)
-		) {
-			return;
-		}
-	} else {
+	if (!frappe.meta.get_docfield(frm.doc.doctype, "taxes")) {
 		return;
 	}
 
+	const trigger_label = frappe.meta.get_translated_label(frm.doc.doctype, triggered_from_field);
+
+	if (!(frm.doc.customer || frm.doc.supplier || frm.doc.lead || frm.doc.party_name)) {
+		undo_and_throw(
+			frm,
+			triggered_from_field,
+			__("Cannot apply taxes from this address"),
+			__("{0} is required to apply taxes. Set {0}, then select {1} again.", [
+				party_label(frm),
+				trigger_label,
+			])
+		);
+	}
+
+	if (!(frm.doc.posting_date || frm.doc.transaction_date)) {
+		undo_and_throw(
+			frm,
+			triggered_from_field,
+			__("Cannot apply taxes from this address"),
+			__("{0} is required to apply taxes. Set {0}, then select {1} again.", [
+				date_label(frm),
+				trigger_label,
+			])
+		);
+	}
+
+	const [party_type, party] = address_party(frm, billing_address_field);
+
 	frappe.call({
 		method: "erpnext.accounts.party.get_address_tax_category",
+		type: "GET",
 		args: {
-			tax_category: frm.doc.tax_category,
 			billing_address: frm.doc[billing_address_field],
 			shipping_address: frm.doc[shipping_address_field],
+			party_type,
+			party,
+			pos_profile: frm.doc.is_pos ? frm.doc.pos_profile : "",
 		},
 		callback: function (r) {
 			if (!r.exc) {
@@ -220,41 +237,50 @@ erpnext.utils.set_taxes_from_address = function (
 };
 
 erpnext.utils.set_taxes = function (frm, triggered_from_field) {
-	if (frappe.meta.get_docfield(frm.doc.doctype, "taxes")) {
-		if (!erpnext.utils.validate_mandatory(frm, "Company", frm.doc.company, triggered_from_field)) {
-			return;
-		}
-
-		if (
-			!erpnext.utils.validate_mandatory(
-				frm,
-				"Lead / Customer / Supplier",
-				frm.doc.customer || frm.doc.supplier || frm.doc.lead || frm.doc.party_name,
-				triggered_from_field
-			)
-		) {
-			return;
-		}
-
-		if (
-			!erpnext.utils.validate_mandatory(
-				frm,
-				"Posting / Transaction Date",
-				frm.doc.posting_date || frm.doc.transaction_date,
-				triggered_from_field
-			)
-		) {
-			return;
-		}
-	} else {
+	if (!frappe.meta.get_docfield(frm.doc.doctype, "taxes")) {
 		return;
+	}
+
+	const trigger_label = frappe.meta.get_translated_label(frm.doc.doctype, triggered_from_field);
+
+	if (!frm.doc.company) {
+		undo_and_throw(
+			frm,
+			triggered_from_field,
+			__("Cannot apply taxes"),
+			__("Company is required to apply taxes. Set Company, then select {0} again.", [trigger_label])
+		);
+	}
+
+	if (!(frm.doc.customer || frm.doc.supplier || frm.doc.lead || frm.doc.party_name)) {
+		undo_and_throw(
+			frm,
+			triggered_from_field,
+			__("Cannot apply taxes"),
+			__("{0} is required to apply taxes. Set {0}, then select {1} again.", [
+				party_label(frm),
+				trigger_label,
+			])
+		);
+	}
+
+	if (!(frm.doc.posting_date || frm.doc.transaction_date)) {
+		undo_and_throw(
+			frm,
+			triggered_from_field,
+			__("Cannot apply taxes"),
+			__("{0} is required to apply taxes. Set {0}, then select {1} again.", [
+				date_label(frm),
+				trigger_label,
+			])
+		);
 	}
 
 	var party_type, party;
 	if (frm.doc.lead) {
 		party_type = "Lead";
 		party = frm.doc.lead;
-	} else if (frm.doc.customer) {
+	} else if (frm.doctype != "Purchase Order" && frm.doc.customer) {
 		party_type = "Customer";
 		party = frm.doc.customer;
 	} else if (frm.doc.supplier) {
@@ -265,12 +291,9 @@ erpnext.utils.set_taxes = function (frm, triggered_from_field) {
 		party = frm.doc.party_name;
 	}
 
-	if (!frm.doc.company) {
-		frappe.throw(__("Kindly select the company first"));
-	}
-
 	frappe.call({
 		method: "erpnext.accounts.party.set_taxes",
+		type: "QUERY",
 		args: {
 			party: party,
 			party_type: party_type,
@@ -279,8 +302,7 @@ erpnext.utils.set_taxes = function (frm, triggered_from_field) {
 			customer_group: frm.doc.customer_group,
 			supplier_group: frm.doc.supplier_group,
 			tax_category: frm.doc.tax_category,
-			billing_address:
-				frm.doc.customer || frm.doc.lead ? frm.doc.customer_address : frm.doc.supplier_address,
+			billing_address: party_type === "Supplier" ? frm.doc.supplier_address : frm.doc.customer_address,
 			shipping_address: frm.doc.shipping_address_name,
 		},
 		callback: function (r) {
@@ -301,6 +323,7 @@ erpnext.utils.get_contact_details = function (frm) {
 
 	frappe.call({
 		method: "frappe.contacts.doctype.contact.contact.get_contact_details",
+		type: "GET",
 		args: { contact: frm.doc.contact_person },
 		callback: function (r) {
 			if (r.message) frm.set_value(r.message);
@@ -318,6 +341,7 @@ erpnext.utils.get_employee_contact_details = function (frm) {
 
 	frappe.call({
 		method: "erpnext.setup.doctype.employee.employee.get_contact_details",
+		type: "GET",
 		args: { employee: frm.doc.party },
 		callback: function (r) {
 			if (r.message) frm.set_value(r.message);
@@ -337,16 +361,6 @@ function reset_contact_fields(frm) {
 	});
 }
 
-erpnext.utils.validate_mandatory = function (frm, label, value, trigger_on) {
-	if (!value) {
-		frm.doc[trigger_on] = "";
-		refresh_field(trigger_on);
-		frappe.throw({ message: __("Please enter {0} first", [label]), title: __("Mandatory") });
-		return false;
-	}
-	return true;
-};
-
 erpnext.utils.get_shipping_address = function (frm, callback) {
 	if (frm.doc.company) {
 		if (
@@ -360,6 +374,7 @@ erpnext.utils.get_shipping_address = function (frm, callback) {
 		}
 		frappe.call({
 			method: "erpnext.accounts.custom.address.get_shipping_address",
+			type: "GET",
 			args: {
 				company: frm.doc.company,
 				address: frm.doc.shipping_address,
@@ -378,4 +393,59 @@ erpnext.utils.get_shipping_address = function (frm, callback) {
 	} else {
 		frappe.msgprint(__("Select company first"));
 	}
+};
+
+function party_field(frm, party_type) {
+	if (frappe.meta.get_docfield(frm.doc.doctype, "party_name")) {
+		return "party_name";
+	}
+	if (party_type === "Customer") {
+		return "customer";
+	}
+	if (party_type === "Supplier") {
+		return "supplier";
+	}
+	if (party_type === "Lead") {
+		return "lead";
+	}
+	return ["customer", "supplier", "lead"].find((field) => frappe.meta.get_docfield(frm.doc.doctype, field));
+}
+
+function address_party(frm, billing_address_field) {
+	if (billing_address_field === "supplier_address") {
+		return ["Supplier", frm.doc.supplier];
+	}
+	if (frm.doc.quotation_to) {
+		return [frm.doc.quotation_to, frm.doc.party_name];
+	}
+	return ["Customer", frm.doc.customer];
+}
+
+function party_label(frm, party_type) {
+	if (frm.doc.quotation_to) {
+		return __(frm.doc.quotation_to);
+	}
+	return frappe.meta.get_translated_label(frm.doc.doctype, party_field(frm, party_type));
+}
+
+function date_label(frm) {
+	const field = frappe.meta.get_docfield(frm.doc.doctype, "posting_date")
+		? "posting_date"
+		: "transaction_date";
+	return frappe.meta.get_translated_label(frm.doc.doctype, field);
+}
+
+function undo_and_throw(frm, field, title, message) {
+	frm.doc[field] = "";
+	refresh_field(field);
+	frappe.throw({ title, message });
+}
+
+// Kept for custom client scripts that call this public helper.
+erpnext.utils.validate_mandatory = function (frm, label, value, trigger_on) {
+	if (value) {
+		return true;
+	}
+	undo_and_throw(frm, trigger_on, __("Mandatory"), __("Please enter {0} first", [label]));
+	return false;
 };

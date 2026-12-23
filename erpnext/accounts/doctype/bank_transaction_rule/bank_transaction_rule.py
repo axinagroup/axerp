@@ -4,10 +4,54 @@
 import re
 
 import frappe
+import regex
 from frappe import _
 from frappe.model.document import Document
 
 from erpnext.accounts.doctype.bank_transaction.bank_transaction import BankTransaction
+
+PLAIN_NUMBER_PATTERN = re.compile(r"^-?\d+(\.\d+)?$")
+# Tokens accepted by safe-expr-eval on the frontend (must stay in sync).
+ALLOWED_FORMULA_TOKEN = re.compile(r"\s+|transaction_amount|\d+(?:\.\d+)?|[+\-*/%^()]")
+PYTHON_ONLY_OPERATORS = ("**", "//")
+DESCRIPTION_REGEX_TIMEOUT = 0.1  # seconds
+
+
+def _is_expr_eval_formula(formula: str) -> bool:
+	position = 0
+	while position < len(formula):
+		match = ALLOWED_FORMULA_TOKEN.match(formula, position)
+		if not match:
+			return False
+		position = match.end()
+
+	return formula.count("(") == formula.count(")")
+
+
+def validate_amount_formula(formula: str) -> None:
+	if not formula:
+		return
+
+	stripped = formula.strip()
+	if PLAIN_NUMBER_PATTERN.match(stripped):
+		return
+
+	if any(operator in stripped for operator in PYTHON_ONLY_OPERATORS):
+		frappe.throw(_("Invalid debit/credit formula: {0}").format(formula))
+
+	if not _is_expr_eval_formula(stripped):
+		frappe.throw(_("Invalid debit/credit formula: {0}").format(formula))
+
+	# expr-eval uses ^ for exponentiation; translate for a smoke-test evaluation only.
+	python_formula = stripped.replace("^", "**")
+
+	try:
+		result = frappe.safe_eval(python_formula, eval_globals=None, eval_locals={"transaction_amount": 1})
+	except Exception:
+		frappe.throw(_("Invalid debit/credit formula: {0}").format(formula))
+
+	if not isinstance(result, (int | float)):
+		frappe.throw(_("Invalid debit/credit formula: {0}").format(formula))
 
 
 class BankTransactionRule(Document):
@@ -86,13 +130,18 @@ class BankTransactionRule(Document):
 							frappe.throw(
 								_("The last account row must not have any debit or credit amounts set.")
 							)
+					else:
+						if account.debit:
+							validate_amount_formula(account.debit)
+						if account.credit:
+							validate_amount_formula(account.credit)
 
 		# Validate regex
 		for rule in self.description_rules:
 			if rule.check == "Regex":
 				try:
-					re.compile(rule.value)
-				except re.error:
+					regex.compile(rule.value)
+				except regex.error:
 					frappe.throw(_("Invalid regex pattern."))
 
 		if self.bank_entry_type == "Single Account":
@@ -172,10 +221,29 @@ class BankTransactionRule(Document):
 					return True
 
 			if rule_desc_rule.check == "Regex":
-				if re.search(value, desc):
+				if self.matches_description_regex(rule_desc_rule.value or "", transaction):
 					return True
 
 		return False
+
+	def matches_description_regex(self, pattern: str, transaction: BankTransaction) -> bool:
+		try:
+			return bool(
+				regex.search(
+					pattern,
+					transaction.description or "",
+					flags=regex.IGNORECASE,
+					timeout=DESCRIPTION_REGEX_TIMEOUT,
+				)
+			)
+		except TimeoutError:
+			frappe.log_error(
+				title="Bank Transaction Rule regex timed out",
+				message=f"Rule {self.name}: pattern {pattern!r} timed out on Bank Transaction {transaction.name}, treated as no match.",
+				reference_doctype=self.doctype,
+				reference_name=self.name,
+			)
+			return False
 
 
 def scheduler_run_rule_evaluation():
@@ -189,8 +257,19 @@ def scheduler_run_rule_evaluation():
 
 @frappe.whitelist(methods=["POST"])
 def run_rule_evaluation(force_evaluate: bool = False):
-	frappe.has_permission("Bank Transaction", ptype="read", throw=True)
-	frappe.enqueue(method=_run_rule_evaluation, force_evaluate=force_evaluate)
+	frappe.has_permission("Bank Transaction", ptype="write", throw=True)
+
+	# Each run covers all transactions, so one queued or running job per mode is enough.
+	job_id = "bank_transaction_rule_evaluation"
+	if force_evaluate:
+		job_id += "_forced"
+
+	frappe.enqueue(
+		method=_run_rule_evaluation,
+		force_evaluate=force_evaluate,
+		job_id=job_id,
+		deduplicate=True,
+	)
 
 
 def _run_rule_evaluation(force_evaluate=False):

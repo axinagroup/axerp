@@ -7,9 +7,10 @@ frappe.listview_settings["Pick List"] = {
 			Draft: "red",
 			Open: "orange",
 			"Partly Delivered": "orange",
+			"Partially Transferred": "yellow",
 			Completed: "green",
 			Cancelled: "red",
 		};
-		return [__(doc.status), status_colors[doc.status], "status,=," + doc.status];
+		return [__(doc.status, null, "Pick List"), status_colors[doc.status], "status,=," + doc.status];
 	},
 };

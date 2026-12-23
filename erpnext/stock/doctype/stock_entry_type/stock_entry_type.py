@@ -44,8 +44,21 @@ class StockEntryType(Document):
 
 	def validate(self):
 		self.validate_standard_type()
+		self.validate_add_to_transit()
 		if self.add_to_transit and self.purpose != "Material Transfer":
 			self.add_to_transit = 0
+
+	def on_trash(self):
+		if self.is_standard:
+			frappe.throw(_("Standard Stock Entry Type {0} cannot be deleted").format(frappe.bold(self.name)))
+
+	def validate_add_to_transit(self):
+		if self.is_standard and self.add_to_transit:
+			frappe.throw(
+				_(
+					"Add to Transit cannot be enabled on the standard Stock Entry Type {0}. Create a separate Stock Entry Type for transit transfers."
+				).format(frappe.bold(self.name))
+			)
 
 	def validate_standard_type(self):
 		if self.is_standard and self.name not in [
@@ -106,6 +119,8 @@ class ManufactureEntry:
 				)
 
 	def add_raw_materials(self):
+		from erpnext.stock.doctype.stock_entry.stock_entry import set_previous_operation_serial_batch
+
 		if self.job_card:
 			item_dict = {}
 			if not item_dict:
@@ -123,13 +138,13 @@ class ManufactureEntry:
 			if backflush_based_on != "BOM":
 				available_serial_batches = self.get_transferred_serial_batches()
 
+			production_share = self.get_production_share()
+			items_to_remove = []
 			for item_code, _dict in item_dict.items():
 				_dict.from_warehouse = self.source_wh.get(item_code) or self.wip_warehouse
 				_dict.to_warehouse = ""
 
-				if backflush_based_on != "BOM" and not frappe.db.get_value(
-					"Job Card", self.job_card, "skip_material_transfer"
-				):
+				if backflush_based_on != "BOM" and not self.skip_material_transfer:
 					calculated_qty = flt(_dict.transferred_qty) - flt(_dict.consumed_qty)
 					if calculated_qty < 0:
 						frappe.throw(
@@ -138,8 +153,30 @@ class ManufactureEntry:
 
 					_dict.qty = calculated_qty
 					self.update_available_serial_batches(_dict, available_serial_batches)
+				else:
+					remaining_qty = max(flt(_dict.qty) - flt(_dict.consumed_qty), 0)
+					_dict.qty = min(flt(_dict.qty) * production_share, remaining_qty)
+					if not _dict.qty:
+						items_to_remove.append(item_code)
+						continue
+
+					if self.skip_material_transfer:
+						set_previous_operation_serial_batch(self.stock_entry, _dict)
+
+			for item_code in items_to_remove:
+				item_dict.pop(item_code)
 
 			self.stock_entry.add_to_stock_entry_detail(item_dict)
+
+	def get_production_share(self):
+		"""Fraction of the job card's for_quantity this entry accounts for; raw materials are
+		generated proportionally so several partial entries never consume more than required.
+		The job card's required qty covers its pending qty too, so the pending qty stays in the base."""
+		for_quantity = flt(frappe.db.get_value("Job Card", self.job_card, "for_quantity"))
+		if not for_quantity:
+			return 1
+
+		return min(flt(self.for_quantity) / for_quantity, 1)
 
 	def parse_available_serial_batches(self, item_dict, available_serial_batches):
 		key = (item_dict.item_code, item_dict.from_warehouse)
@@ -153,22 +190,20 @@ class ManufactureEntry:
 		batches = frappe._dict()
 
 		if _avl_dict.serial_nos:
-			serial_nos = _avl_dict.serial_nos[: cint(qty)]
+			serial_nos = [sn for sn, sn_qty in _avl_dict.serial_nos.items() if sn_qty > 0][: cint(qty)]
 			qty -= len(serial_nos)
 			for sn in serial_nos:
-				_avl_dict.serial_nos.remove(sn)
+				del _avl_dict.serial_nos[sn]
 
 		elif _avl_dict.batches:
-			batches = frappe._dict()
+			precision = frappe.get_precision("Serial and Batch Entry", "qty")
 			for batch_no, batch_qty in _avl_dict.batches.items():
 				if qty <= 0:
 					break
-				if batch_qty <= qty:
+				batch_qty = flt(min(batch_qty, qty), precision)
+				if batch_qty > 0:
 					batches[batch_no] = batch_qty
-					qty -= batch_qty
-				else:
-					batches[batch_no] = qty
-					qty = 0
+					qty = flt(qty - batch_qty, precision)
 
 			for _used_batch_no in batches:
 				_avl_dict.batches[_used_batch_no] -= batches[_used_batch_no]
@@ -214,12 +249,21 @@ class ManufactureEntry:
 				stock_entry_detail.s_warehouse,
 				stock_entry_detail.t_warehouse,
 				stock_entry.purpose,
+				stock_entry.is_return,
 			)
 			.where(
 				(stock_entry.job_card == self.job_card)
 				& (stock_entry_detail.serial_and_batch_bundle.isnotnull())
 				& (stock_entry.docstatus == 1)
-				& (stock_entry.purpose.isin(["Material Transfer for Manufacture", "Manufacture"]))
+				& (
+					stock_entry.purpose.isin(
+						[
+							"Material Transfer for Manufacture",
+							"Manufacture",
+							"Material Consumption for Manufacture",
+						]
+					)
+				)
 			)
 			.orderby(stock_entry.posting_date, stock_entry.posting_time)
 		).run(as_dict=True)
@@ -230,15 +274,14 @@ class ManufactureEntry:
 		stock_entry_data = self.get_stock_entry_data()
 
 		for row in stock_entry_data:
-			warehouse = (
-				row.t_warehouse if row.purpose == "Material Transfer for Manufacture" else row.s_warehouse
-			)
+			transfer_to_wip = row.purpose == "Material Transfer for Manufacture" and not row.is_return
+			warehouse = row.t_warehouse if transfer_to_wip else row.s_warehouse
 			key = (row.item_code, warehouse)
 			if key not in available_serial_batches:
 				available_serial_batches[key] = frappe._dict(
 					{
 						"batches": defaultdict(float),
-						"serial_nos": [],
+						"serial_nos": defaultdict(float),
 					}
 				)
 
@@ -248,17 +291,15 @@ class ManufactureEntry:
 				"Serial and Batch Entry",
 				filters={"parent": row.serial_and_batch_bundle},
 				fields=["serial_no", "batch_no", "qty"],
+				order_by="idx",
 			)
 			for entry in sabb_data:
+				# Bundles record outward quantities from the source, including transfers into WIP.
+				qty = -flt(entry.qty) if transfer_to_wip else flt(entry.qty)
 				if entry.serial_no:
-					if entry.qty > 0:
-						_avl_dict.serial_nos.append(entry.serial_no)
-					else:
-						_avl_dict.serial_nos.remove(entry.serial_no)
+					_avl_dict.serial_nos[entry.serial_no] += qty
 				if entry.batch_no:
-					_avl_dict.batches[entry.batch_no] += flt(entry.qty) * (
-						-1 if row.purpose == "Material Transfer for Manufacture" else 1
-					)
+					_avl_dict.batches[entry.batch_no] += qty
 
 		return available_serial_batches
 
