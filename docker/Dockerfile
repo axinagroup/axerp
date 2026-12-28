@@ -7,13 +7,13 @@
 #
 # Build:
 #   docker build --platform linux/arm64 -f docker/Dockerfile \
-#     -t axerp:v16.64.0-axerp -t axerp:prod .
+#     -t axerp:v16.64.1-axerp -t axerp:prod .
 
-ARG ERPNEXT_VERSION=v16.64.0
+ARG ERPNEXT_VERSION=v16.64.1
 ARG HRMS_VERSION=version-16
 ARG CRM_VERSION=main
 # develop is v16-compatible. Its frontend imports @framework/ui modules that
-# the v16.64.0 base image does not ship; those are copied in below.
+# the v16.64.1 base image does not ship; those are copied in below.
 ARG INSIGHTS_VERSION=develop
 ARG WIKI_VERSION=version-3
 ARG BLOG_VERSION=develop
@@ -34,19 +34,19 @@ USER root
 RUN git clone --depth 1 --branch ${HRMS_VERSION} \
       https://github.com/frappe/hrms.git \
       /home/frappe/frappe-bench/apps/hrms \
-    && chown -R frappe:frappe /home/frappe/frappe-bench/apps/hrms
+    && chown -R frappe /home/frappe/frappe-bench/apps/hrms
 
 # ── CRM ───────────────────────────────────────────────────────────────────
 RUN git clone --depth 1 --branch ${CRM_VERSION} \
       https://github.com/frappe/crm.git \
       /home/frappe/frappe-bench/apps/crm \
-    && chown -R frappe:frappe /home/frappe/frappe-bench/apps/crm
+    && chown -R frappe /home/frappe/frappe-bench/apps/crm
 
 # ── Insights ──────────────────────────────────────────────────────────────
 RUN git clone --depth 1 --branch ${INSIGHTS_VERSION} \
       https://github.com/frappe/insights.git \
       /home/frappe/frappe-bench/apps/insights \
- && chown -R frappe:frappe /home/frappe/frappe-bench/apps/insights
+ && chown -R frappe /home/frappe/frappe-bench/apps/insights
 
 # Insights develop imports @framework/ui/telemetry, TrialBanner, and the island
 # builder. Those landed on frappe develop after the v16.36.1 image was built.
@@ -67,22 +67,22 @@ RUN git clone --depth 1 --filter=blob:none --sparse --branch develop \
  && if [ -d /tmp/frappe-ui/ui/patches ]; then cp -a /tmp/frappe-ui/ui/patches "${UI}/patches"; fi \
  && python3 -c 'import json; p="/home/frappe/frappe-bench/apps/frappe/ui/package.json"; pkg=json.load(open(p)); e=pkg.setdefault("exports", {}); e.setdefault("./island", {"import": "./island/index.js"}); e.setdefault("./island/host", {"import": "./island/host.js"}); e["./island/Island.vue"]="./island/Island.vue"; e.setdefault("./vite/island", {"import": "./vite/island/index.js"}); f=open(p,"w"); json.dump(pkg, f, indent=2); f.write("\n"); f.close()' \
  && rm -rf /tmp/frappe-ui \
- && chown -R frappe:frappe /home/frappe/frappe-bench/apps/frappe/ui
+ && chown -R frappe /home/frappe/frappe-bench/apps/frappe/ui
 
 # ── Wiki ──────────────────────────────────────────────────────────────────
 RUN git clone --depth 1 --branch ${WIKI_VERSION} \
       https://github.com/frappe/wiki.git \
       /home/frappe/frappe-bench/apps/wiki \
-    && chown -R frappe:frappe /home/frappe/frappe-bench/apps/wiki
+    && chown -R frappe /home/frappe/frappe-bench/apps/wiki
 
 # ── Blog ──────────────────────────────────────────────────────────────────
 RUN git clone --depth 1 --branch ${BLOG_VERSION} \
       https://github.com/frappe/blog.git \
       /home/frappe/frappe-bench/apps/blog \
-    && chown -R frappe:frappe /home/frappe/frappe-bench/apps/blog
+    && chown -R frappe /home/frappe/frappe-bench/apps/blog
 
 # ── AXERP (rebranded ERPNext) ──────────────────────────────────────────────
-COPY --chown=frappe:frappe . /home/frappe/frappe-bench/apps/erpnext
+COPY --chown=frappe . /home/frappe/frappe-bench/apps/erpnext
 
 USER frappe
 WORKDIR /home/frappe/frappe-bench
@@ -163,9 +163,10 @@ RUN set -e; \
     echo "Baked path contents:"; ls "${BAKED}/"
 
 # Blog icon override — upstream ships teal #016E7D; AXERP uses orange
-COPY --chown=frappe:frappe docker/blog-orange.svg /home/frappe/frappe-bench/assets/blog/blog.svg
+COPY --chown=frappe docker/blog-orange.svg /home/frappe/frappe-bench/assets/blog/blog.svg
 
 FROM builder AS final
+ARG ERPNEXT_VERSION
 LABEL org.opencontainers.image.title="AXERP" \
       org.opencontainers.image.description="Operating System for Carbon Sovereignty" \
       org.opencontainers.image.vendor="Axina Group Inc." \
