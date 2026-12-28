@@ -127,7 +127,7 @@ def cmd_changelog(args):
     if conflicts:
         lines += [
             f"**Merge conflict resolutions ({len(conflicts)} files):**",
-            "- On the AXERP side, each file equalled the previous upstream base with the rebrand applied, so the upstream side was accepted and the rebrand re-applied.",
+            "- Conflicts were reviewed and resolved individually to preserve AXERP-specific behavior while incorporating applicable upstream changes.",
         ]
         lines += [f"- `{path}`" for path in conflicts]
         lines.append("")

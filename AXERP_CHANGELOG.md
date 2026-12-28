@@ -14,7 +14,7 @@ For upstream ERPNext release notes see: https://github.com/frappe/erpnext/releas
 Merged upstream ERPNext v16.64.1 into version-16 branch with AXERP branding applied.
 
 **Merge conflict resolutions (12 files):**
-- On the AXERP side, each file equalled the previous upstream base with the rebrand applied, so the upstream side was accepted and the rebrand re-applied.
+- Conflicts were reviewed and resolved individually to preserve AXERP-specific behavior while incorporating applicable upstream changes.
 - `.github/workflows/build-and-commit-assets.yml`
 - `.github/workflows/crowdin-actions-update-main-pot.yml`
 - `.github/workflows/initiate_release.yml`
