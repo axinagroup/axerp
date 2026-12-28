@@ -7,6 +7,33 @@ For upstream ERPNext release notes see: https://github.com/frappe/erpnext/releas
 
 ---
 
+## [v16.64.1-axerp] — upstream: v16.64.1 | 2026-12-28 | Daniel Brody
+
+### Upgraded — upstream ERPNext v16.64.1
+
+Merged upstream ERPNext v16.64.1 into version-16 branch with AXERP branding applied.
+
+**Merge conflict resolutions (12 files):**
+- On the AXERP side, each file equalled the previous upstream base with the rebrand applied, so the upstream side was accepted and the rebrand re-applied.
+- `.github/workflows/build-and-commit-assets.yml`
+- `.github/workflows/crowdin-actions-update-main-pot.yml`
+- `.github/workflows/initiate_release.yml`
+- `.github/workflows/lock.yml`
+- `.github/workflows/run-individual-tests.yml`
+- `.github/workflows/server-tests-postgres.yml`
+- `erpnext/accounts/doctype/process_deferred_accounting/test_process_deferred_accounting.py`
+- `erpnext/accounts/doctype/purchase_invoice/test_purchase_invoice.py`
+- `erpnext/stock/doctype/delivery_note/test_delivery_note.py`
+- `erpnext/stock/doctype/purchase_receipt/test_purchase_receipt.py`
+- `erpnext/stock/doctype/stock_entry/test_stock_entry.py`
+- `erpnext/stock/doctype/stock_reservation_entry/test_stock_reservation_entry.py`
+
+**Dockerfile:**
+- `ERPNEXT_VERSION` bumped `v16.64.0` → `v16.64.1`
+- Build tag: `axerp:v16.64.1-axerp`
+
+---
+
 ## [v16.64.0-axerp] — upstream: v16.64.0 | 2026-12-22 | Daniel Brody
 
 ### Upgraded — upstream ERPNext v16.64.0

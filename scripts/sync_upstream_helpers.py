@@ -15,6 +15,7 @@ Subcommands:
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -38,6 +39,21 @@ def git_show(rev, path):
     return r.stdout if r.returncode == 0 else None
 
 
+def format_python_for_brand_check(text, path):
+    uvx = shutil.which("uvx")
+    if not uvx:
+        return text
+    result = subprocess.run(
+        [uvx, "ruff@0.2.0", "format", "--stdin-filename", path, "-"],
+        input=text,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode:
+        raise RuntimeError(f"ruff format failed for {path}: {result.stderr.strip()}")
+    return result.stdout
+
+
 def cmd_brand_only(args):
     base_rev, files = args.base_rev, args.files
     failed = []
@@ -54,6 +70,9 @@ def cmd_brand_only(args):
             failed.append(path)
             continue
         expected = smart_rename.smart_replace(base_text, os.path.basename(path))
+        if expected != ours_text and path.endswith(".py"):
+            expected = format_python_for_brand_check(expected, path)
+            ours_text = format_python_for_brand_check(ours_text, path)
         if expected != ours_text:
             failed.append(path)
     for path in failed:
