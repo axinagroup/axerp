@@ -3,8 +3,10 @@
 #
 # Sync AXERP version-16 with an upstream ERPNext release tag.
 #
-#   scripts/sync_upstream.sh <upstream-tag> [--auto-resolve-brand-only] [--push]
+#   scripts/sync_upstream.sh [<upstream-tag>|latest] [--auto-resolve-brand-only] [--push]
 #   scripts/sync_upstream.sh <upstream-tag> --finish     # after resolving conflicts by hand
+#
+# With no tag or 'latest', selects the highest stable v16.X.Y tag from frappe/erpnext.
 #
 # What it does:
 #   1. Fetches the upstream tag from frappe/erpnext (adds the 'upstream' remote if missing).
@@ -22,12 +24,15 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 <upstream-tag> [--auto-resolve-brand-only] [--push] [--finish]" >&2
+  echo "usage: $0 [<upstream-tag>|latest] [--auto-resolve-brand-only] [--push] [--finish]" >&2
   exit 2
 }
 
-[ $# -ge 1 ] || usage
-UPSTREAM_TAG="$1"; shift
+UPSTREAM_TAG="latest"
+if [ $# -gt 0 ] && [[ "$1" != --* ]]; then
+  UPSTREAM_TAG="$1"
+  shift
+fi
 AUTO_RESOLVE=0; PUSH=0; FINISH=0
 for arg in "$@"; do
   case "$arg" in
@@ -38,7 +43,7 @@ for arg in "$@"; do
   esac
 done
 
-if ! [[ "$UPSTREAM_TAG" =~ ^v16\.[0-9]+\.[0-9]+$ ]]; then
+if [ "$UPSTREAM_TAG" != "latest" ] && ! [[ "$UPSTREAM_TAG" =~ ^v16\.[0-9]+\.[0-9]+$ ]]; then
   echo "❌ upstream tag must look like v16.X.Y, got: $UPSTREAM_TAG" >&2
   exit 2
 fi
@@ -100,6 +105,7 @@ finish() {
 }
 
 if [ "$FINISH" -eq 1 ]; then
+  [ "$UPSTREAM_TAG" != "latest" ] || { echo "❌ --finish requires an explicit upstream tag." >&2; exit 2; }
   git rev-parse -q --verify MERGE_HEAD >/dev/null || { echo "❌ No merge in progress on $(git branch --show-current)." >&2; exit 1; }
   if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
     echo "❌ Unresolved conflicts remain:" >&2
@@ -125,6 +131,17 @@ fi
 if ! git remote get-url upstream >/dev/null 2>&1; then
   echo "➕ Adding upstream remote (frappe/erpnext)..."
   git remote add upstream https://github.com/frappe/erpnext.git
+fi
+if [ "$UPSTREAM_TAG" = "latest" ]; then
+  echo "🔎 Resolving latest stable ERPNext v16 release tag..."
+  UPSTREAM_TAG="$(git ls-remote --tags --refs upstream 'refs/tags/v16.*' | awk '$2 ~ /^refs\/tags\/v16\.[0-9]+\.[0-9]+$/ { sub("refs/tags/", "", $2); print $2 }' | sort -V | tail -n 1)"
+  if [ -z "$UPSTREAM_TAG" ]; then
+    echo "❌ Could not find a stable v16.X.Y tag in frappe/erpnext." >&2
+    exit 1
+  fi
+  AXERP_TAG="${UPSTREAM_TAG}-axerp"
+  BRANCH="sync/upstream-${UPSTREAM_TAG}"
+  echo "✅ Latest stable ERPNext v16 release: $UPSTREAM_TAG"
 fi
 echo "⬇️  Fetching origin/version-16 and upstream $UPSTREAM_TAG..."
 git fetch origin version-16
