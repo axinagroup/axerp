@@ -122,10 +122,6 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   echo "❌ Working tree has uncommitted changes. Commit or stash them first." >&2
   exit 1
 fi
-if git rev-parse -q --verify "refs/heads/$BRANCH" >/dev/null; then
-  echo "❌ Branch $BRANCH already exists. Delete it or choose another tag." >&2
-  exit 1
-fi
 
 # ---- Fetch ---------------------------------------------------------------
 if ! git remote get-url upstream >/dev/null 2>&1; then
@@ -142,6 +138,10 @@ if [ "$UPSTREAM_TAG" = "latest" ]; then
   AXERP_TAG="${UPSTREAM_TAG}-axerp"
   BRANCH="sync/upstream-${UPSTREAM_TAG}"
   echo "✅ Latest stable ERPNext v16 release: $UPSTREAM_TAG"
+fi
+if git rev-parse -q --verify "refs/heads/$BRANCH" >/dev/null; then
+  echo "❌ Branch $BRANCH already exists. Delete it or choose another tag." >&2
+  exit 1
 fi
 echo "⬇️  Fetching origin/version-16 and upstream $UPSTREAM_TAG..."
 git fetch origin version-16
